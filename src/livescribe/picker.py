@@ -112,16 +112,20 @@ class Picker:
         grid.attach(placement, 1, 3, 2, 1)
 
         nudge = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
-        for label, dx, dy in (("←", -40, 0), ("→", 40, 0), ("↑", 0, -30), ("↓", 0, 30)):
+        for label, dx, dy in (("←", -40, 0), ("→", 40, 0), ("↑", 0, 30), ("↓", 0, -30)):
             button = Gtk.Button(label=label)
             button.set_tooltip_text("Move the overlay")
             button.connect("clicked", lambda _b, dx=dx, dy=dy: self._nudge(dx, dy))
             nudge.append(button)
+        reset = Gtk.Button(label="Reset")
+        reset.set_tooltip_text("Clear the arrow-key offset")
+        reset.connect("clicked", lambda *_: self._reset_offset())
+        nudge.append(reset)
         grid.attach(self._label("Move"), 0, 4, 1, 1)
         grid.attach(nudge, 1, 4, 2, 1)
 
-        self.position_dropdown.connect("notify::selected", self._placement_changed)
-        self.screen_dropdown.connect("notify::selected", self._placement_changed)
+        self.position_dropdown.connect("notify::selected", self._position_changed)
+        self.screen_dropdown.connect("notify::selected", self._screen_changed)
 
         outer.append(grid)
 
@@ -188,16 +192,24 @@ class Picker:
                 labels.append(f"Screen {index + 1} — {monitor.get_model()}")
         return labels or ["Screen 1"]
 
-    def _placement_changed(self, *_args) -> None:
+    def _position_changed(self, *_args) -> None:
         if self._suppress:
             return
         position = POSITIONS[self.position_dropdown.get_selected()]
-        screen = self.screen_dropdown.get_selected()
         self.ui["position"] = position
-        self.ui["screen"] = screen
-        config.save_ui(position=position, screen=screen)
+        self.ui["dx"] = 0
+        self.ui["dy"] = 0
+        config.save_ui(position=position, dx=0, dy=0)
         if self.child is not None:
             self._send(f"position {position}")
+
+    def _screen_changed(self, *_args) -> None:
+        if self._suppress:
+            return
+        screen = self.screen_dropdown.get_selected()
+        self.ui["screen"] = screen
+        config.save_ui(screen=screen)
+        if self.child is not None:
             self._send(f"screen {screen}")
 
     def _nudge(self, dx: int, dy: int) -> None:
@@ -206,6 +218,13 @@ class Picker:
         config.save_ui(dx=self.ui["dx"], dy=self.ui["dy"])
         if self.child is not None:
             self._send(f"nudge {dx} {dy}")
+
+    def _reset_offset(self) -> None:
+        self.ui["dx"] = 0
+        self.ui["dy"] = 0
+        config.save_ui(dx=0, dy=0)
+        if self.child is not None:
+            self._send("reset")
 
     def _send(self, command: str) -> None:
         try:

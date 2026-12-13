@@ -40,6 +40,14 @@ def _words(text: str) -> list[str]:
     return [w for w in text.split() if w]
 
 
+def display_text(text: str) -> str:
+    """The sentence being spoken now, so a long utterance does not scroll the strip."""
+    parts = re.split(r"(?<=[.!?])\s+", text.strip())
+    if len(parts) > 1 and len(parts[-1].strip()) >= 2:
+        return parts[-1].strip()
+    return text.strip()
+
+
 class RingBuffer:
     def __init__(self, seconds: float = 20.0, rate: int = SAMPLE_RATE):
         self.size = int(seconds * rate)
@@ -271,10 +279,11 @@ class Engine:
         if not text:
             return
         self.lag = elapsed
+        shown = display_text(text)
         with self.lock:
             self.current_text = text
             prev_line = self.prev_line
-        self.on_update(prev_line, text, "", False)
+        self.on_update(prev_line, shown, "", False)
 
     def _maybe_finalize(self) -> None:
         with self.lock:
@@ -284,5 +293,5 @@ class Engine:
                 return
             self.prev_line = self.current_text
             self.current_text = ""
-            line = self.prev_line
+            line = display_text(self.prev_line)
         self.on_update("", line, "", True)

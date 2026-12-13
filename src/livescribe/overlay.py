@@ -62,6 +62,9 @@ class Overlay:
         self.dy = int(dy)
         self.width = width
         self.font_size = font_size
+        self.box_width = 1100
+        self.box_height = 100
+        self._last_markup = ""
         self.app = Gtk.Application(application_id=app_id)
         self.app.connect("activate", self._on_activate)
         self.window: Gtk.ApplicationWindow | None = None
@@ -90,14 +93,17 @@ class Overlay:
         box.add_css_class("caption-box")
         box.set_halign(Gtk.Align.CENTER)
         box.set_valign(Gtk.Align.END)
+        box.set_size_request(self.box_width, self.box_height)
         box.set_opacity(0.0)
 
         label = Gtk.Label()
         label.set_use_markup(True)
         label.add_css_class("caption")
         label.set_wrap(True)
-        label.set_justify(Gtk.Justification.CENTER)
-        label.set_max_width_chars(70)
+        label.set_justify(Gtk.Justification.LEFT)
+        label.set_xalign(0.0)
+        label.set_valign(Gtk.Align.END)
+        label.set_vexpand(True)
         label.set_lines(2)
         label.set_ellipsize(Pango.EllipsizeMode.START)
         box.append(label)
@@ -164,8 +170,10 @@ class Overlay:
 
         vertical, horizontal = self.position.split("-", 1)
         vertical_edge = LayerShell.Edge.TOP if vertical == "top" else LayerShell.Edge.BOTTOM
+        # dy is positive upwards, whatever edge we are anchored to.
+        vertical_offset = self.dy if vertical == "bottom" else -self.dy
         LayerShell.set_anchor(self.window, vertical_edge, True)
-        LayerShell.set_margin(self.window, vertical_edge, max(0, 90 + self.dy))
+        LayerShell.set_margin(self.window, vertical_edge, max(0, 90 + vertical_offset))
 
         if horizontal == "center":
             geometry = self._monitor_geometry()
@@ -176,11 +184,11 @@ class Overlay:
             LayerShell.set_margin(self.window, LayerShell.Edge.LEFT, max(0, 120 + self.dx))
             LayerShell.set_margin(self.window, LayerShell.Edge.RIGHT, max(0, 120 - self.dx))
         elif horizontal == "left":
-            self.window.set_default_size(-1, -1)
+            self.window.set_default_size(self.box_width, -1)
             LayerShell.set_anchor(self.window, LayerShell.Edge.LEFT, True)
             LayerShell.set_margin(self.window, LayerShell.Edge.LEFT, max(0, 120 + self.dx))
         else:
-            self.window.set_default_size(-1, -1)
+            self.window.set_default_size(self.box_width, -1)
             LayerShell.set_anchor(self.window, LayerShell.Edge.RIGHT, True)
             LayerShell.set_margin(self.window, LayerShell.Edge.RIGHT, max(0, 120 - self.dx))
 
@@ -235,7 +243,10 @@ class Overlay:
             return False
         command = parts[0]
         if command == "position" and len(parts) >= 2:
-            self.set_placement(position=parts[1])
+            # A preset means that preset: drop any nudges from the previous one.
+            self.set_placement(position=parts[1], dx=0, dy=0)
+        elif command == "reset":
+            self.set_placement(dx=0, dy=0)
         elif command == "nudge" and len(parts) >= 3:
             self.set_placement(dx=self.dx + int(parts[1]), dy=self.dy + int(parts[2]))
         elif command == "screen" and len(parts) >= 2:
@@ -264,7 +275,9 @@ class Overlay:
         if tentative:
             tail = GLib.markup_escape_text(tentative)
             markup = f'{markup} <span foreground="#aeb6bf">{tail}</span>' if markup else tail
-        self.label.set_markup(markup)
+        if markup != self._last_markup:
+            self._last_markup = markup
+            self.label.set_markup(markup)
         return False
 
     # -- lifecycle ------------------------------------------------------
