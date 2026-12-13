@@ -43,9 +43,11 @@ selected app ──► its normal sink ──► your speakers (untouched)
   stream with autoconnect off and links the application's output ports into it. The application
   keeps playing to its normal sink; PipeWire fans the audio out as a second copy, so nothing is
   rerouted and nothing is interrupted.
-* **Streaming.** A window that starts at the current utterance is decoded every 500 ms.
-  Whisper has no streaming mode, so the line is the current best hypothesis and is frozen when
-  speech pauses for 0.8 s. There is no word-level commitment yet: text near the end can change.
+* **Streaming, without jumping.** A window that starts at the current utterance is decoded every
+  500 ms. The caption only ever grows: a hypothesis that extends what is shown replaces it, a
+  shorter one is ignored, and a hypothesis that starts mid-line is stitched on by its overlap.
+  The committed text is wrapped to the strip and only its last two lines are drawn, so text
+  already on screen does not move when new words arrive.
 * **Overlay.** GTK4 on the `wlr-layer-shell` overlay layer, click-through, two-line label.
   On KDE, `libgtk4-layer-shell` must be preloaded before libwayland; the CLI does that itself.
 
@@ -88,7 +90,8 @@ cd livescribe
 
 The picker lists every application currently playing audio. Choose one, press **Start
 captions**, and the overlay appears; **Stop** ends it. Pick the monitor and position in the same
-window; the arrow buttons move the overlay live and the choice is remembered for next time. It can
+window; the arrow buttons move the overlay live and the choice is remembered for next time.
+Font, size and background opacity are in the same window, and their changes apply live. It can
 also be launched straight into a session, which makes a convenient desktop shortcut:
 
 ```bash
@@ -111,12 +114,14 @@ livescribe run --app Firefox \
   --model ~/.local/share/livescribe/models/ggml-large-v3-turbo-q5_0.bin \
   --language en \
   --window 10 --hop 0.5 \
+  --font "Sans" --font-size 30 --opacity 0.78 \
   --no-overlay
 ```
 
 * `--language auto` lets Whisper detect it; `en` is the default.
 * `--window` is the longest context sent to the model; `--hop` is the decode interval.
 * `--no-overlay` prints committed lines in the terminal.
+* `--font`, `--font-size` and `--opacity` set the caption style; the picker edits the same values.
 
 `livescribe demo --file talk.wav --realtime` runs the whole pipeline over a file, without
 capturing audio — useful to try a model.

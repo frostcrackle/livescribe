@@ -1,8 +1,11 @@
 """A click-through caption strip on the wlr-layer-shell overlay layer.
 
-Placement is a preset (bottom-center, bottom-left, …) plus small dx/dy offsets,
-remembered in ~/.config/livescribe/config.json. A running overlay also listens on
-$XDG_RUNTIME_DIR/livescribe.sock, so the picker can move it live.
+Placement is a preset plus dx/dy offsets; typography is font, size and background
+opacity. Both are remembered and can be changed live over a Unix socket.
+
+Captions are paged, not reflowed: the committed transcript is wrapped to the
+strip width and only its last two lines are drawn, so text already on screen does
+not move when new words arrive.
 """
 from __future__ import annotations
 
@@ -14,6 +17,7 @@ import gi
 
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
+gi.require_version("Pango", "1.0")
 gi.require_version("Gtk4LayerShell", "1.0")
 
 import cairo  # noqa: E402
@@ -21,12 +25,6 @@ from gi.repository import Gdk, GLib, Gtk, Pango  # noqa: E402
 from gi.repository import Gtk4LayerShell as LayerShell  # noqa: E402
 
 from . import config  # noqa: E402
-
-_CSS = b"""
-window.overlay { background: transparent; }
-.caption-box { background-color: rgba(0, 0, 0, 0.78); border-radius: 16px; padding: 8px 26px; }
-.caption { color: #ffffff; font-weight: 600; }
-"""
 
 EDGES = (
     LayerShell.Edge.TOP,
@@ -52,42 +50,73 @@ class Overlay:
         screen: int = 0,
         dx: int = 0,
         dy: int = 0,
-        width: int = 1400,
+        font: str = "Sans",
         font_size: int = 30,
+        opacity: float = 0.78,
+        width: int = 1100,
         app_id: str = "io.github.livescribe.Overlay",
     ):
         self.position = position if position in POSITIONS else "bottom-center"
         self.screen = max(0, int(screen))
         self.dx = int(dx)
         self.dy = int(dy)
-        self.width = width
-        self.font_size = font_size
-        self.box_width = 1100
-        self.box_height = 100
-        self._last_markup = ""
+        self.font = font or "Sans"
+        self.font_size = max(12, min(72, int(font_size)))
+        self.opacity = max(0.15, min(1.0, float(opacity)))
+        self.box_width = width
         self.app = Gtk.Application(application_id=app_id)
         self.app.connect("activate", self._on_activate)
         self.window: Gtk.ApplicationWindow | None = None
         self.box: Gtk.Box | None = None
         self.label: Gtk.Label | None = None
+        self._provider: Gtk.CssProvider | None = None
+        self._last_committed = ""
+        self._last_shown = ""
         self._sock: socket.socket | None = None
         self._sock_stop = threading.Event()
+
+    # -- styling --------------------------------------------------------
+    @property
+    def box_height(self) -> int:
+        return int(2 * self.font_size * 1.34) + 20
+
+    def _css(self) -> bytes:
+        return (
+            f".caption-box {{ background-color: rgba(0, 0, 0, {self.opacity:.2f}); "
+            "border-radius: 16px; padding: 8px 26px; }"
+            ".caption { color: #ffffff; font-weight: 600; }"
+        ).encode()
+
+    def _apply_font(self) -> None:
+        if self.label is None or self.box is None:
+            return
+        attrs = Pango.AttrList()
+        attrs.insert(Pango.attr_family_new(self.font))
+        attrs.insert(Pango.attr_size_new(self.font_size * Pango.SCALE))
+        self.label.set_attributes(attrs)
+        self.box.set_size_request(self.box_width, self.box_height)
+        self._apply_text(self._last_committed)
+
+    def _apply_opacity(self) -> None:
+        if self._provider is not None:
+            self._provider.load_from_data(self._css())
 
     # -- construction ---------------------------------------------------
     def _on_activate(self, app: Gtk.Application) -> None:
         provider = Gtk.CssProvider()
-        provider.load_from_data(_CSS)
+        provider.load_from_data(self._css())
         display = Gdk.Display.get_default()
         if display is not None:
             Gtk.StyleContext.add_provider_for_display(
                 display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
             )
+        self._provider = provider
 
         window = Gtk.ApplicationWindow(application=app)
         window.add_css_class("overlay")
         window.set_decorated(False)
         window.set_resizable(False)
-        window.set_default_size(self.width, -1)
+        window.set_default_size(self.box_width, -1)
 
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         box.add_css_class("caption-box")
@@ -97,15 +126,12 @@ class Overlay:
         box.set_opacity(0.0)
 
         label = Gtk.Label()
-        label.set_use_markup(True)
         label.add_css_class("caption")
-        label.set_wrap(True)
-        label.set_justify(Gtk.Justification.LEFT)
+        label.set_wrap(False)
         label.set_xalign(0.0)
+        label.set_justify(Gtk.Justification.LEFT)
         label.set_valign(Gtk.Align.END)
         label.set_vexpand(True)
-        label.set_lines(2)
-        label.set_ellipsize(Pango.EllipsizeMode.START)
         box.append(label)
         window.set_child(box)
 
@@ -123,6 +149,7 @@ class Overlay:
         self.window = window
         self.box = box
         self.label = label
+        self._apply_font()
         self._apply_screen()
         self._apply_placement()
 
@@ -170,7 +197,6 @@ class Overlay:
 
         vertical, horizontal = self.position.split("-", 1)
         vertical_edge = LayerShell.Edge.TOP if vertical == "top" else LayerShell.Edge.BOTTOM
-        # dy is positive upwards, whatever edge we are anchored to.
         vertical_offset = self.dy if vertical == "bottom" else -self.dy
         LayerShell.set_anchor(self.window, vertical_edge, True)
         LayerShell.set_margin(self.window, vertical_edge, max(0, 90 + vertical_offset))
@@ -192,7 +218,7 @@ class Overlay:
             LayerShell.set_anchor(self.window, LayerShell.Edge.RIGHT, True)
             LayerShell.set_margin(self.window, LayerShell.Edge.RIGHT, max(0, 120 - self.dx))
 
-    # -- commands -------------------------------------------------------
+    # -- setters --------------------------------------------------------
     def set_placement(self, position: str | None = None, dx: int | None = None, dy: int | None = None) -> None:
         if position in POSITIONS:
             self.position = position
@@ -209,6 +235,25 @@ class Overlay:
         self._apply_placement()
         config.save_ui(screen=self.screen)
 
+    def set_font(self, family: str) -> None:
+        family = family.strip()
+        if not family:
+            return
+        self.font = family
+        self._apply_font()
+        config.save_ui(font=self.font)
+
+    def set_font_size(self, size: int) -> None:
+        self.font_size = max(12, min(72, int(size)))
+        self._apply_font()
+        config.save_ui(font_size=self.font_size)
+
+    def set_opacity(self, value: float) -> None:
+        self.opacity = max(0.15, min(1.0, float(value)))
+        self._apply_opacity()
+        config.save_ui(opacity=self.opacity)
+
+    # -- commands -------------------------------------------------------
     def _start_socket(self) -> None:
         path = config.SOCKET_PATH
         try:
@@ -238,19 +283,25 @@ class Overlay:
                 GLib.idle_add(self._handle, data)
 
     def _handle(self, data: str) -> bool:
-        parts = data.split()
-        if not parts:
-            return False
-        command = parts[0]
-        if command == "position" and len(parts) >= 2:
-            # A preset means that preset: drop any nudges from the previous one.
-            self.set_placement(position=parts[1], dx=0, dy=0)
+        command, _, rest = data.partition(" ")
+        rest = rest.strip()
+        if command == "position" and rest:
+            # A preset means that preset: drop nudges from the previous one.
+            self.set_placement(position=rest, dx=0, dy=0)
         elif command == "reset":
             self.set_placement(dx=0, dy=0)
-        elif command == "nudge" and len(parts) >= 3:
-            self.set_placement(dx=self.dx + int(parts[1]), dy=self.dy + int(parts[2]))
-        elif command == "screen" and len(parts) >= 2:
-            self.set_screen(int(parts[1]))
+        elif command == "nudge" and rest:
+            parts = rest.split()
+            if len(parts) >= 2:
+                self.set_placement(dx=self.dx + int(parts[0]), dy=self.dy + int(parts[1]))
+        elif command == "screen" and rest:
+            self.set_screen(int(rest))
+        elif command == "font" and rest:
+            self.set_font(rest)
+        elif command == "fontsize" and rest:
+            self.set_font_size(int(rest))
+        elif command == "opacity" and rest:
+            self.set_opacity(float(rest))
         return False
 
     def _stop_socket(self) -> None:
@@ -264,20 +315,38 @@ class Overlay:
 
     # -- captions -------------------------------------------------------
     def update(self, prev: str, committed: str, tentative: str) -> None:
-        GLib.idle_add(self._apply_text, committed, tentative)
+        GLib.idle_add(self._apply_text, committed)
 
-    def _apply_text(self, committed: str, tentative: str) -> bool:
+    def _apply_text(self, committed: str) -> bool:
         if self.box is None or self.label is None:
             return False
-        has_text = bool(committed or tentative)
-        self.box.set_opacity(1.0 if has_text else 0.0)
-        markup = GLib.markup_escape_text(committed)
-        if tentative:
-            tail = GLib.markup_escape_text(tentative)
-            markup = f'{markup} <span foreground="#aeb6bf">{tail}</span>' if markup else tail
-        if markup != self._last_markup:
-            self._last_markup = markup
-            self.label.set_markup(markup)
+        self._last_committed = committed
+        if not committed:
+            self.box.set_opacity(0.0)
+            self._last_shown = ""
+            self.label.set_text("")
+            return False
+        self.box.set_opacity(1.0)
+
+        layout = self.label.create_pango_layout(committed)
+        width = max(200, self.box_width - 52)
+        layout.set_width(width * Pango.SCALE)
+        layout.set_wrap(Pango.WrapMode.WORD_CHAR)
+        lines = layout.get_lines()
+        chunks: list[str] = []
+        for line in lines:
+            start = int(line.start_index)
+            length = int(line.length)
+            if length > 0:
+                chunk = committed[start : start + length].strip()
+                if chunk:
+                    chunks.append(chunk)
+        if not chunks:
+            chunks = [committed]
+        shown = "\n".join(chunks[-2:])
+        if shown != self._last_shown:
+            self._last_shown = shown
+            self.label.set_text(shown)
         return False
 
     # -- lifecycle ------------------------------------------------------

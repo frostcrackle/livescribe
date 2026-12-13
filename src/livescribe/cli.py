@@ -92,7 +92,7 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     server = _server(model, args.threads)
     ui = config.load_ui()
-    for key in ("position", "screen", "dx", "dy"):
+    for key in ("position", "screen", "dx", "dy", "font", "font_size", "opacity"):
         value = getattr(args, key, None)
         if value is not None:
             ui[key] = value
@@ -106,6 +106,9 @@ def cmd_run(args: argparse.Namespace) -> int:
             screen=int(ui["screen"]),
             dx=int(ui["dx"]),
             dy=int(ui["dy"]),
+            font=ui["font"],
+            font_size=int(ui["font_size"]),
+            opacity=float(ui["opacity"]),
         )
     stop = threading.Event()
 
@@ -247,6 +250,9 @@ def cmd_overlay_demo(_args: argparse.Namespace) -> int:
         screen=int(ui["screen"]),
         dx=int(ui["dx"]),
         dy=int(ui["dy"]),
+        font=ui["font"],
+        font_size=int(ui["font_size"]),
+        opacity=float(ui["opacity"]),
     )
     messages = [
         ("", "And so, my fellow Americans,", "ask not what your country can do for you"),
@@ -301,6 +307,9 @@ def build_parser() -> argparse.ArgumentParser:
                         "top-center", "top-left", "top-right"], help="overlay position preset")
     p_run.add_argument("--dx", type=int, help="horizontal offset in px")
     p_run.add_argument("--dy", type=int, help="vertical offset in px")
+    p_run.add_argument("--font", help="caption font family")
+    p_run.add_argument("--font-size", type=int, help="caption font size in px")
+    p_run.add_argument("--opacity", type=float, help="caption background opacity 0.15-1.0")
     p_run.set_defaults(func=cmd_run)
 
     p_demo = sub.add_parser("demo", help="run the pipeline over an audio file, without capturing audio")

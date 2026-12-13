@@ -18,7 +18,15 @@ CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / 
 CONFIG_FILE = CONFIG_DIR / "config.json"
 SOCKET_PATH = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "livescribe.sock"
 
-UI_DEFAULTS = {"screen": 0, "position": "bottom-center", "dx": 0, "dy": 0}
+UI_DEFAULTS = {
+    "screen": 0,
+    "position": "bottom-center",
+    "dx": 0,
+    "dy": 0,
+    "font": "Sans",
+    "font_size": 30,
+    "opacity": 0.78,
+}
 
 
 def load_ui() -> dict:

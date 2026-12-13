@@ -59,7 +59,7 @@ class Picker:
 
         window = Gtk.ApplicationWindow(application=app)
         window.set_title("livescribe")
-        window.set_default_size(680, 420)
+        window.set_default_size(700, 580)
 
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         outer.set_margin_top(18)
@@ -127,6 +127,37 @@ class Picker:
         self.position_dropdown.connect("notify::selected", self._position_changed)
         self.screen_dropdown.connect("notify::selected", self._screen_changed)
 
+        grid.attach(self._label("Style"), 0, 5, 1, 1)
+        style = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.font_names = self._font_names()
+        self.font_dropdown = Gtk.DropDown.new_from_strings(self.font_names)
+        self.font_dropdown.set_hexpand(True)
+        self.font_dropdown.set_enable_search(True)
+        if self.ui["font"] in self.font_names:
+            self.font_dropdown.set_selected(self.font_names.index(self.ui["font"]))
+        style.append(self.font_dropdown)
+        self.sizes = [20, 24, 28, 30, 32, 36, 40, 44, 48, 56]
+        self.size_dropdown = Gtk.DropDown.new_from_strings([f"{size} px" for size in self.sizes])
+        self.size_dropdown.set_selected(
+            self.sizes.index(int(self.ui["font_size"])) if int(self.ui["font_size"]) in self.sizes else 3
+        )
+        style.append(self.size_dropdown)
+        grid.attach(style, 1, 5, 2, 1)
+
+        grid.attach(self._label("Opacity"), 0, 6, 1, 1)
+        self.opacity_scale = Gtk.Scale.new_with_range(
+            Gtk.Orientation.HORIZONTAL, 0.15, 1.0, 0.05
+        )
+        self.opacity_scale.set_digits(2)
+        self.opacity_scale.set_draw_value(True)
+        self.opacity_scale.set_hexpand(True)
+        self.opacity_scale.set_value(float(self.ui["opacity"]))
+        grid.attach(self.opacity_scale, 1, 6, 2, 1)
+
+        self.font_dropdown.connect("notify::selected", self._style_changed)
+        self.size_dropdown.connect("notify::selected", self._style_changed)
+        self.opacity_scale.connect("value-changed", self._style_changed)
+
         outer.append(grid)
 
         buttons = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
@@ -191,6 +222,32 @@ class Picker:
                 geometry = monitor.get_geometry()
                 labels.append(f"Screen {index + 1} — {monitor.get_model()}")
         return labels or ["Screen 1"]
+
+    def _font_names(self) -> list[str]:
+        display = Gdk.Display.get_default()
+        names = ["Sans"]
+        if display is not None:
+            font_map = Gtk.Label().get_pango_context().get_font_map()
+            names = sorted({f.get_name() for f in font_map.list_families()})
+            if "Sans" in names:
+                names.remove("Sans")
+            names.insert(0, "Sans")
+        return names
+
+    def _style_changed(self, *_args) -> None:
+        if self._suppress:
+            return
+        font = self.font_names[self.font_dropdown.get_selected()]
+        size = self.sizes[self.size_dropdown.get_selected()]
+        opacity = round(float(self.opacity_scale.get_value()), 2)
+        self.ui["font"] = font
+        self.ui["font_size"] = size
+        self.ui["opacity"] = opacity
+        config.save_ui(font=font, font_size=size, opacity=opacity)
+        if self.child is not None:
+            self._send(f"font {font}")
+            self._send(f"fontsize {size}")
+            self._send(f"opacity {opacity}")
 
     def _position_changed(self, *_args) -> None:
         if self._suppress:
@@ -364,6 +421,12 @@ class Picker:
             str(self.ui["dx"]),
             "--dy",
             str(self.ui["dy"]),
+            "--font",
+            self.ui["font"],
+            "--font-size",
+            str(self.ui["font_size"]),
+            "--opacity",
+            str(self.ui["opacity"]),
         ]
 
         env = os.environ.copy()

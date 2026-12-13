@@ -40,12 +40,31 @@ def _words(text: str) -> list[str]:
     return [w for w in text.split() if w]
 
 
-def display_text(text: str) -> str:
-    """The sentence being spoken now, so a long utterance does not scroll the strip."""
-    parts = re.split(r"(?<=[.!?])\s+", text.strip())
-    if len(parts) > 1 and len(parts[-1].strip()) >= 2:
-        return parts[-1].strip()
-    return text.strip()
+def _display_merge(old: str, new: str) -> str:
+    """Grow the displayed text; never replace it with a fragment or a revision.
+
+    Whisper re-decodes a sliding window, so a hypothesis can lose its beginning or
+    rewrite an early word. Replacing the caption with that makes the whole line
+    jump. Here the text only ever grows: a hypothesis that extends what is shown
+    replaces it, a shorter one is ignored, and a hypothesis that starts mid-line
+    is stitched on by its overlap with the end of the shown text.
+    """
+    if not old:
+        return new
+    if old == new:
+        return old
+    old_words = old.split()
+    new_words = new.split()
+    old_norm = [_norm(w) for w in old_words]
+    new_norm = [_norm(w) for w in new_words]
+    if new_norm[: len(old_norm)] == old_norm:
+        return new
+    if old_norm[: len(new_norm)] == new_norm:
+        return old
+    for k in range(min(len(old_norm), len(new_norm)), 1, -1):
+        if old_norm[-k:] == new_norm[:k]:
+            return old + " " + " ".join(new_words[k:])
+    return old
 
 
 class RingBuffer:
@@ -213,6 +232,7 @@ class Engine:
 
         self.prev_line = ""
         self.current_text = ""
+        self.current_display = ""
         self.lock = threading.Lock()
 
         self.decodes = 0
@@ -279,9 +299,10 @@ class Engine:
         if not text:
             return
         self.lag = elapsed
-        shown = display_text(text)
         with self.lock:
             self.current_text = text
+            self.current_display = _display_merge(self.current_display, text)
+            shown = self.current_display
             prev_line = self.prev_line
         self.on_update(prev_line, shown, "", False)
 
@@ -292,6 +313,7 @@ class Engine:
             if not self.current_text:
                 return
             self.prev_line = self.current_text
+            line = self.current_display or self.current_text
             self.current_text = ""
-            line = display_text(self.prev_line)
+            self.current_display = ""
         self.on_update("", line, "", True)
