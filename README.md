@@ -135,9 +135,27 @@ capturing audio — useful to try a model.
 
 ## Models
 
-Any `ggml-*.bin` from [whisper.cpp](https://github.com/ggml-org/whisper.cpp) works, e.g.
-`ggml-large-v3-turbo-q5_0` (recommended), `ggml-large-v3`, `ggml-medium`, distil models.
-Put them in `~/.local/share/livescribe/models/` or pass `--model`.
+Any `ggml-*.bin` from [whisper.cpp](https://github.com/ggml-org/whisper.cpp) works. Put them in
+`~/.local/share/livescribe/models/` or pass `--model`.
+
+On a Radeon RX 9070 XT (Vulkan), `ggml-large-v3` (f16, 2.9 GB, ~3 GB VRAM) decodes an 11 s
+window in about 0.32 s after a 0.67 s load — barely slower than `large-v3-turbo` q5_0
+(~0.27 s) and more accurate. It is the model to pick when accuracy matters.
+
+### An application lists the microphone but captures silence
+
+Some PipeWire versions deliver no capture buffers at the default 2 s Pulse fragment. Shorten it:
+
+```ini
+# ~/.config/pipewire/pipewire-pulse.conf.d/99-capture-frag.conf
+pulse.properties = {
+    pulse.default.frag = 960/48000
+    pulse.min.frag = 256/48000
+}
+```
+
+Then `systemctl --user restart pipewire-pulse` and restart the application. Native PipeWire
+capture is unaffected; this is specific to the PulseAudio protocol.
 
 ## Limitations
 
