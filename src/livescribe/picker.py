@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import os
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -15,11 +16,22 @@ from gi.repository import Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
 
 from . import apps, config
 
+POSITIONS = (
+    "bottom-center",
+    "bottom-left",
+    "bottom-right",
+    "top-center",
+    "top-left",
+    "top-right",
+)
+
 
 class Picker:
     def __init__(self, initial_app: str | None = None, autostart: bool = False):
         self.initial_app = initial_app
         self.autostart = autostart
+        self.ui = config.load_ui()
+        self._suppress = True
         self.app = Gtk.Application(application_id="io.github.livescribe.Picker")
         self.app.connect("activate", self._on_activate)
         self.window: Gtk.ApplicationWindow | None = None
@@ -47,7 +59,7 @@ class Picker:
 
         window = Gtk.ApplicationWindow(application=app)
         window.set_title("livescribe")
-        window.set_default_size(560, 380)
+        window.set_default_size(680, 420)
 
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         outer.set_margin_top(18)
@@ -85,6 +97,31 @@ class Picker:
         self.language.set_hexpand(False)
         self.language.set_width_chars(8)
         grid.attach(self.language, 1, 2, 1, 1)
+
+        grid.attach(self._label("Placement"), 0, 3, 1, 1)
+        placement = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.position_dropdown = Gtk.DropDown.new_from_strings(list(POSITIONS))
+        self.position_dropdown.set_selected(
+            POSITIONS.index(self.ui["position"]) if self.ui["position"] in POSITIONS else 0
+        )
+        placement.append(self.position_dropdown)
+        self.screen_dropdown = Gtk.DropDown.new_from_strings(self._screen_labels())
+        screens = self._screen_labels()
+        self.screen_dropdown.set_selected(min(int(self.ui["screen"]), max(0, len(screens) - 1)))
+        placement.append(self.screen_dropdown)
+        grid.attach(placement, 1, 3, 2, 1)
+
+        nudge = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        for label, dx, dy in (("←", -40, 0), ("→", 40, 0), ("↑", 0, -30), ("↓", 0, 30)):
+            button = Gtk.Button(label=label)
+            button.set_tooltip_text("Move the overlay")
+            button.connect("clicked", lambda _b, dx=dx, dy=dy: self._nudge(dx, dy))
+            nudge.append(button)
+        grid.attach(self._label("Move"), 0, 4, 1, 1)
+        grid.attach(nudge, 1, 4, 2, 1)
+
+        self.position_dropdown.connect("notify::selected", self._placement_changed)
+        self.screen_dropdown.connect("notify::selected", self._placement_changed)
 
         outer.append(grid)
 
@@ -129,6 +166,7 @@ class Picker:
         window.present()
 
         self.window = window
+        self._suppress = False
         self.refresh_apps()
         self.refresh_models()
         if self.initial_app:
@@ -138,6 +176,45 @@ class Picker:
         GLib.timeout_add_seconds(3, self._auto_refresh)
         signal.signal(signal.SIGINT, lambda *_: GLib.idle_add(self._quit_clean))
         signal.signal(signal.SIGTERM, lambda *_: GLib.idle_add(self._quit_clean))
+
+    def _screen_labels(self) -> list[str]:
+        display = Gdk.Display.get_default()
+        labels: list[str] = []
+        if display is not None:
+            monitors = display.get_monitors()
+            for index in range(monitors.get_n_items()):
+                monitor = monitors.get_item(index)
+                geometry = monitor.get_geometry()
+                labels.append(f"Screen {index + 1} — {monitor.get_model()}")
+        return labels or ["Screen 1"]
+
+    def _placement_changed(self, *_args) -> None:
+        if self._suppress:
+            return
+        position = POSITIONS[self.position_dropdown.get_selected()]
+        screen = self.screen_dropdown.get_selected()
+        self.ui["position"] = position
+        self.ui["screen"] = screen
+        config.save_ui(position=position, screen=screen)
+        if self.child is not None:
+            self._send(f"position {position}")
+            self._send(f"screen {screen}")
+
+    def _nudge(self, dx: int, dy: int) -> None:
+        self.ui["dx"] = int(self.ui.get("dx", 0)) + dx
+        self.ui["dy"] = int(self.ui.get("dy", 0)) + dy
+        config.save_ui(dx=self.ui["dx"], dy=self.ui["dy"])
+        if self.child is not None:
+            self._send(f"nudge {dx} {dy}")
+
+    def _send(self, command: str) -> None:
+        try:
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                sock.settimeout(0.5)
+                sock.connect(str(config.SOCKET_PATH))
+                sock.sendall((command + "\n").encode())
+        except OSError:
+            pass
 
     @staticmethod
     def _label(text: str) -> Gtk.Label:
@@ -259,6 +336,16 @@ class Picker:
         language = self.language.get_text().strip()
         if language:
             cmd += ["--language", language]
+        cmd += [
+            "--screen",
+            str(self.ui["screen"]),
+            "--position",
+            self.ui["position"],
+            "--dx",
+            str(self.ui["dx"]),
+            "--dy",
+            str(self.ui["dy"]),
+        ]
 
         env = os.environ.copy()
         self.child = subprocess.Popen(
@@ -290,6 +377,8 @@ class Picker:
             return False
         if line.startswith("["):
             self.last_line.set_text(line)
+        elif line.startswith("status:"):
+            self.status.set_text(line[7:].strip())
         elif "error" in line.lower() or "Traceback" in line or "no app matching" in line:
             self.status.set_text(line)
         return False

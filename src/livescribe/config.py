@@ -1,6 +1,7 @@
 """Configuration and defaults."""
 from __future__ import annotations
 
+import json
 import os
 import shutil
 from pathlib import Path
@@ -14,6 +15,30 @@ FRAME_SAMPLES = SAMPLE_RATE * FRAME_MS // 1000
 DATA_DIR = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share")) / APP_NAME
 MODEL_DIR = DATA_DIR / "models"
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / APP_NAME
+CONFIG_FILE = CONFIG_DIR / "config.json"
+SOCKET_PATH = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "livescribe.sock"
+
+UI_DEFAULTS = {"screen": 0, "position": "bottom-center", "dx": 0, "dy": 0}
+
+
+def load_ui() -> dict:
+    data: dict = {}
+    try:
+        data = json.loads(CONFIG_FILE.read_text())
+    except Exception:
+        pass
+    ui = dict(UI_DEFAULTS)
+    for key in UI_DEFAULTS:
+        if key in data:
+            ui[key] = data[key]
+    return ui
+
+
+def save_ui(**changes) -> None:
+    ui = load_ui()
+    ui.update(changes)
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    CONFIG_FILE.write_text(json.dumps(ui, indent=1) + "\n")
 
 # Streaming defaults chosen for a ~1.5 s commit latency on a modern GPU.
 WINDOW_SECONDS = 10.0

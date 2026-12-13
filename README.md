@@ -29,19 +29,20 @@ Existing Linux caption tools each miss something:
 ## How it works
 
 ```
-selected app ──► private null sink ──► loopback ──► your normal output (you still hear it)
-                        │
-                        └─ monitor ──► parec 16 kHz ──► rolling utterance window
-                                                              │
-                                                    whisper-server (Vulkan)
-                                                              │
-                                                    GTK4 layer-shell overlay
+selected app ──► its normal sink ──► your speakers (untouched)
+       │
+       └─ PipeWire port tap ──► 16 kHz mono ──► rolling utterance window
+                                                       │
+                                             whisper-server (Vulkan)
+                                                       │
+                                             GTK4 layer-shell overlay
 ```
 
-* **Per-app capture.** PipeWire's PulseAudio protocol has no per-stream capture: `parec
-  --device=<app>` silently records the default source. So livescribe gives the chosen app a
-  private sink, moves its streams there, loops the audio back to where it was, and records the
-  sink's monitor. All of that is automatic and restored on exit (including on Ctrl-C).
+* **Per-app capture.** PipeWire's PulseAudio protocol has no per-stream capture, and moving a
+  stream with `pactl` is reverted when EasyEffects pins it. livescribe instead creates a capture
+  stream with autoconnect off and links the application's output ports into it. The application
+  keeps playing to its normal sink; PipeWire fans the audio out as a second copy, so nothing is
+  rerouted and nothing is interrupted.
 * **Streaming.** A window that starts at the current utterance is decoded every 500 ms.
   Whisper has no streaming mode, so the line is the current best hypothesis and is frozen when
   speech pauses for 0.8 s. There is no word-level commitment yet: text near the end can change.
@@ -71,7 +72,7 @@ sudo pacman -S python-gobject gtk4 gtk4-layer-shell libpulse pipewire-pulse cmak
 ## Build and run
 
 ```bash
-git clone https://github.com/frostcrackle/livescribe.git livescribe
+git clone <this repo> livescribe
 cd livescribe
 
 # whisper.cpp + Vulkan, vendoring Vulkan/SPIR-V headers (no sudo, no system headers)
@@ -86,14 +87,15 @@ cd livescribe
 ```
 
 The picker lists every application currently playing audio. Choose one, press **Start
-captions**, and the overlay appears; **Stop** restores the audio routing. It can also be launched
-straight into a session, which makes a convenient desktop shortcut:
+captions**, and the overlay appears; **Stop** ends it. Pick the monitor and position in the same
+window; the arrow buttons move the overlay live and the choice is remembered for next time. It can
+also be launched straight into a session, which makes a convenient desktop shortcut:
 
 ```bash
 ./bin/livescribe picker --app Firefox --start
 ```
 
-`Ctrl-C` stops the session, restores the audio routing and removes the private sink.
+`Ctrl-C` stops the session and removes the capture stream.
 
 Optional install:
 

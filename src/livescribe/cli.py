@@ -12,9 +12,9 @@ from pathlib import Path
 
 import numpy as np
 
-from . import apps, config, routing
+from . import apps, config
 from .asr import Engine, WhisperServer
-from .capture import Capture
+from .tap import PortTap
 
 
 def _ensure_overlay_runtime() -> None:
@@ -63,7 +63,13 @@ def _overlay_or_none(no_overlay: bool):
         return None
     from .overlay import Overlay
 
-    return Overlay()
+    ui = config.load_ui()
+    return Overlay(
+        position=ui["position"],
+        screen=int(ui["screen"]),
+        dx=int(ui["dx"]),
+        dy=int(ui["dy"]),
+    )
 
 
 def cmd_list(_args: argparse.Namespace) -> int:
@@ -85,9 +91,22 @@ def cmd_run(args: argparse.Namespace) -> int:
     print(f"livescribe: capturing {app_name} with {model.name}", flush=True)
 
     server = _server(model, args.threads)
-    route = routing.AppRoute(app_name)
-    route.start()
-    overlay = _overlay_or_none(args.no_overlay)
+    ui = config.load_ui()
+    for key in ("position", "screen", "dx", "dy"):
+        value = getattr(args, key, None)
+        if value is not None:
+            ui[key] = value
+    config.save_ui(**ui)
+    overlay = None
+    if not args.no_overlay:
+        from .overlay import Overlay
+
+        overlay = Overlay(
+            position=ui["position"],
+            screen=int(ui["screen"]),
+            dx=int(ui["dx"]),
+            dy=int(ui["dy"]),
+        )
     stop = threading.Event()
 
     def on_update(prev: str, committed: str, tentative: str, final: bool) -> None:
@@ -104,23 +123,32 @@ def cmd_run(args: argparse.Namespace) -> int:
         window=args.window,
         hop=args.hop,
     )
-    capture = Capture(route.monitor, engine.feed)
-    capture.start()
+    tap = PortTap(app_name, engine.feed)
+    tap.start()
+    print(f"status: listening to {app_name}", flush=True)
     worker = threading.Thread(target=engine.run, args=(stop,), daemon=True)
     worker.start()
 
-    def adopt_new_streams() -> None:
-        while not stop.wait(2.0):
-            route.sync()
+    def status_loop() -> None:
+        warned = False
+        while not stop.wait(1.0):
+            quiet = engine.audio_time - engine.last_speech_at
+            if quiet > 4.0 and not warned:
+                print(
+                    "status: waiting for audio — check that the app is playing and not muted",
+                    flush=True,
+                )
+                warned = True
+            elif quiet <= 2.0:
+                warned = False
 
-    threading.Thread(target=adopt_new_streams, daemon=True).start()
+    threading.Thread(target=status_loop, daemon=True).start()
 
     def shutdown(*_args) -> None:
         if stop.is_set():
             return
         stop.set()
-        capture.stop()
-        route.stop()
+        tap.stop()
         server.stop()
 
     def on_signal(*_args) -> None:
@@ -213,7 +241,13 @@ def cmd_demo(args: argparse.Namespace) -> int:
 def cmd_overlay_demo(_args: argparse.Namespace) -> int:
     from .overlay import Overlay
 
-    overlay = Overlay()
+    ui = config.load_ui()
+    overlay = Overlay(
+        position=ui["position"],
+        screen=int(ui["screen"]),
+        dx=int(ui["dx"]),
+        dy=int(ui["dy"]),
+    )
     messages = [
         ("", "And so, my fellow Americans,", "ask not what your country can do for you"),
         ("And so, my fellow Americans, ask not what your country can do for you.", "", ""),
@@ -262,6 +296,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--hop", type=float, default=config.HOP_SECONDS, help="decode interval in seconds")
     p_run.add_argument("--threads", type=int, default=6, help="whisper threads")
     p_run.add_argument("--no-overlay", action="store_true", help="print captions instead of drawing them")
+    p_run.add_argument("--screen", type=int, help="monitor index (default: from config)")
+    p_run.add_argument("--position", choices=["bottom-center", "bottom-left", "bottom-right",
+                        "top-center", "top-left", "top-right"], help="overlay position preset")
+    p_run.add_argument("--dx", type=int, help="horizontal offset in px")
+    p_run.add_argument("--dy", type=int, help="vertical offset in px")
     p_run.set_defaults(func=cmd_run)
 
     p_demo = sub.add_parser("demo", help="run the pipeline over an audio file, without capturing audio")

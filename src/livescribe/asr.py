@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import re
 import socket
 import subprocess
@@ -258,6 +259,15 @@ class Engine:
         if not text:
             text = " ".join(str(seg.get("text", "")).strip() for seg in segments).strip()
         text = " ".join(text.split())
+        rms = float(np.sqrt(np.mean(window * window))) if len(window) else 0.0
+        if os.environ.get("LIVESCRIBE_DEBUG"):
+            print(f"debug: win={len(window)/SAMPLE_RATE:.1f}s rms={rms:.4f} text={text[:60]!r}", flush=True)
+        # Whisper invents "Thank you." and similar lines on silence; never show them.
+        no_speech = [float(seg.get("no_speech_prob", 0.0)) for seg in segments]
+        if rms < 0.0015:
+            return
+        if no_speech and min(no_speech) > 0.75 and rms < 0.004:
+            return
         if not text:
             return
         self.lag = elapsed
