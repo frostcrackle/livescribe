@@ -71,7 +71,7 @@ sudo pacman -S python-gobject gtk4 gtk4-layer-shell libpulse pipewire-pulse cmak
 ## Build and run
 
 ```bash
-git clone <this repo> livescribe
+git clone https://github.com/frostcrackle/livescribe.git livescribe
 cd livescribe
 
 # whisper.cpp + Vulkan, vendoring Vulkan/SPIR-V headers (no sudo, no system headers)
