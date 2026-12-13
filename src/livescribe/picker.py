@@ -1,0 +1,335 @@
+"""A small control window: pick an application, start and stop captions."""
+from __future__ import annotations
+
+import os
+import signal
+import subprocess
+import sys
+import threading
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+from gi.repository import Gdk, Gio, GLib, Gtk, Pango  # noqa: E402
+
+from . import apps, config
+
+
+class Picker:
+    def __init__(self, initial_app: str | None = None, autostart: bool = False):
+        self.initial_app = initial_app
+        self.autostart = autostart
+        self.app = Gtk.Application(application_id="io.github.livescribe.Picker")
+        self.app.connect("activate", self._on_activate)
+        self.window: Gtk.ApplicationWindow | None = None
+        self.app_names: list[str] = []
+        self.labels: list[str] = []
+        self.models: list = []
+        self.child: subprocess.Popen[str] | None = None
+        self.reader: threading.Thread | None = None
+
+    # -- construction ---------------------------------------------------
+    def _on_activate(self, app: Gtk.Application) -> None:
+        provider = Gtk.CssProvider()
+        provider.load_from_data(
+            b"""
+            .title { font-size: 20px; font-weight: 700; }
+            .status { color: alpha(currentColor, 0.65); }
+            .caption { font-family: monospace; color: alpha(currentColor, 0.85); }
+            """
+        )
+        display = Gdk.Display.get_default()
+        if display is not None:
+            Gtk.StyleContext.add_provider_for_display(
+                display, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            )
+
+        window = Gtk.ApplicationWindow(application=app)
+        window.set_title("livescribe")
+        window.set_default_size(560, 380)
+
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        outer.set_margin_top(18)
+        outer.set_margin_bottom(18)
+        outer.set_margin_start(18)
+        outer.set_margin_end(18)
+
+        title = Gtk.Label(label="Live captions for one application")
+        title.set_xalign(0)
+        title.add_css_class("title")
+        outer.append(title)
+
+        grid = Gtk.Grid(row_spacing=8, column_spacing=10)
+        grid.set_hexpand(True)
+
+        grid.attach(self._label("Application"), 0, 0, 1, 1)
+        self.app_dropdown = Gtk.DropDown.new_from_strings(["Nothing is playing"])
+        self.app_dropdown.set_hexpand(True)
+        grid.attach(self.app_dropdown, 1, 0, 1, 1)
+        self.refresh_button = Gtk.Button(label="Refresh")
+        self.refresh_button.connect("clicked", lambda *_: self.refresh_apps())
+        grid.attach(self.refresh_button, 2, 0, 1, 1)
+
+        grid.attach(self._label("Model"), 0, 1, 1, 1)
+        self.model_dropdown = Gtk.DropDown.new_from_strings(["Default model"])
+        self.model_dropdown.set_hexpand(True)
+        grid.attach(self.model_dropdown, 1, 1, 1, 1)
+        choose = Gtk.Button(label="Choose…")
+        choose.connect("clicked", self._choose_model)
+        grid.attach(choose, 2, 1, 1, 1)
+
+        grid.attach(self._label("Language"), 0, 2, 1, 1)
+        self.language = Gtk.Entry()
+        self.language.set_text("en")
+        self.language.set_hexpand(False)
+        self.language.set_width_chars(8)
+        grid.attach(self.language, 1, 2, 1, 1)
+
+        outer.append(grid)
+
+        buttons = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.start_button = Gtk.Button(label="Start captions")
+        self.start_button.add_css_class("suggested-action")
+        self.start_button.connect("clicked", lambda *_: self.start())
+        self.stop_button = Gtk.Button(label="Stop")
+        self.stop_button.add_css_class("destructive-action")
+        self.stop_button.connect("clicked", lambda *_: self.stop())
+        self.stop_button.set_sensitive(False)
+        buttons.append(self.start_button)
+        buttons.append(self.stop_button)
+        outer.append(buttons)
+
+        self.status = Gtk.Label(label="Pick an application that is playing audio.")
+        self.status.set_xalign(0)
+        self.status.set_wrap(True)
+        self.status.add_css_class("status")
+        outer.append(self.status)
+
+        self.last_line = Gtk.Label(label="")
+        self.last_line.set_xalign(0)
+        self.last_line.set_wrap(True)
+        self.last_line.set_lines(3)
+        self.last_line.set_ellipsize(Pango.EllipsizeMode.END)
+        self.last_line.add_css_class("caption")
+        self.last_line.set_vexpand(True)
+        self.last_line.set_valign(Gtk.Align.START)
+        outer.append(self.last_line)
+
+        hint = Gtk.Label(
+            label="Captions appear in a click-through strip at the bottom of the active screen."
+        )
+        hint.set_xalign(0)
+        hint.set_wrap(True)
+        hint.add_css_class("status")
+        outer.append(hint)
+
+        window.set_child(outer)
+        window.connect("close-request", self._on_close)
+        window.present()
+
+        self.window = window
+        self.refresh_apps()
+        self.refresh_models()
+        if self.initial_app:
+            self._select_app(self.initial_app)
+        if self.autostart:
+            GLib.idle_add(self._autostart)
+        GLib.timeout_add_seconds(3, self._auto_refresh)
+        signal.signal(signal.SIGINT, lambda *_: GLib.idle_add(self._quit_clean))
+        signal.signal(signal.SIGTERM, lambda *_: GLib.idle_add(self._quit_clean))
+
+    @staticmethod
+    def _label(text: str) -> Gtk.Label:
+        label = Gtk.Label(label=text)
+        label.set_xalign(0)
+        return label
+
+    # -- lists ----------------------------------------------------------
+    def refresh_apps(self) -> None:
+        if self.child is not None:
+            return
+        grouped = apps.applications()
+        names = list(grouped)
+        labels = [f"{name} — {len(grouped[name])} stream(s)" for name in names]
+        if not labels:
+            labels = ["Nothing is playing"]
+        if labels == self.labels and names == self.app_names:
+            self.start_button.set_sensitive(bool(names))
+            return
+        self.labels = labels
+        previous = self._selected_app()
+        self.app_dropdown.set_model(Gtk.StringList.new(labels))
+        self.app_names = names
+        if previous in names:
+            self.app_dropdown.set_selected(names.index(previous))
+        self.start_button.set_sensitive(bool(names))
+        if names:
+            self.status.set_text("Pick an application, then start.")
+        else:
+            self.status.set_text("Nothing is playing audio right now.")
+
+    def refresh_models(self) -> None:
+        self.models = []
+        labels = ["Default model"]
+        if config.MODEL_DIR.is_dir():
+            for path in sorted(config.MODEL_DIR.glob("*.bin")) + sorted(
+                config.MODEL_DIR.glob("*.ggml")
+            ):
+                self.models.append(path)
+                labels.append(path.name)
+        self.model_dropdown.set_model(Gtk.StringList.new(labels))
+
+    def _auto_refresh(self) -> bool:
+        if self.window is None:
+            return False
+        self.refresh_apps()
+        return True
+
+    def _select_app(self, name: str) -> None:
+        if name in self.app_names:
+            self.app_dropdown.set_selected(self.app_names.index(name))
+
+    def _autostart(self) -> bool:
+        self.start()
+        return False
+
+    def _quit_clean(self) -> bool:
+        self.stop()
+        if self.child is not None:
+            try:
+                self.child.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                self.child.kill()
+        self.app.quit()
+        return False
+
+    def _selected_app(self) -> str | None:
+        index = self.app_dropdown.get_selected()
+        if 0 <= index < len(self.app_names):
+            return self.app_names[index]
+        return None
+
+    def _selected_model(self):
+        index = self.model_dropdown.get_selected()
+        if 1 <= index <= len(self.models):
+            return self.models[index - 1]
+        return None
+
+    def _choose_model(self, *_args) -> None:
+        dialog = Gtk.FileDialog(title="Choose a whisper.cpp model")
+        filters = Gtk.FileFilter()
+        filters.set_name("whisper.cpp models")
+        filters.add_pattern("*.bin")
+        filters.add_pattern("*.ggml")
+        store = Gio.ListStore.new(Gtk.FileFilter)
+        store.append(filters)
+        dialog.set_filters(store)
+        dialog.open(self.window, None, self._model_chosen)
+
+    def _model_chosen(self, dialog, result) -> None:
+        try:
+            file = dialog.open_finish(result)
+        except GLib.Error:
+            return
+        if file is None:
+            return
+        path = file.get_path()
+        if not path:
+            return
+        from pathlib import Path
+
+        self.models.insert(0, Path(path))
+        labels = ["Default model"] + [m.name for m in self.models]
+        self.model_dropdown.set_model(Gtk.StringList.new(labels))
+        self.model_dropdown.set_selected(1)
+
+    # -- session --------------------------------------------------------
+    def start(self) -> None:
+        if self.child is not None:
+            return
+        name = self._selected_app()
+        if not name:
+            self.status.set_text("Nothing is playing audio right now.")
+            return
+        cmd = [sys.executable, "-m", "livescribe", "run", "--app", name]
+        model = self._selected_model()
+        if model is not None:
+            cmd += ["--model", str(model)]
+        language = self.language.get_text().strip()
+        if language:
+            cmd += ["--language", language]
+
+        env = os.environ.copy()
+        self.child = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+            env=env,
+        )
+        self.start_button.set_sensitive(False)
+        self.stop_button.set_sensitive(True)
+        self.refresh_button.set_sensitive(False)
+        self.app_dropdown.set_sensitive(False)
+        self.status.set_text(f"Starting — listening to {name}…")
+        self.last_line.set_text("")
+        self.reader = threading.Thread(target=self._read_output, daemon=True)
+        self.reader.start()
+
+    def _read_output(self) -> None:
+        assert self.child is not None and self.child.stdout is not None
+        for line in self.child.stdout:
+            GLib.idle_add(self._on_line, line.strip())
+        code = self.child.wait()
+        GLib.idle_add(self._on_exit, code)
+
+    def _on_line(self, line: str) -> bool:
+        if not line:
+            return False
+        if line.startswith("["):
+            self.last_line.set_text(line)
+        elif "error" in line.lower() or "Traceback" in line or "no app matching" in line:
+            self.status.set_text(line)
+        return False
+
+    def _on_exit(self, code: int) -> bool:
+        self.child = None
+        self.start_button.set_sensitive(bool(self.app_names))
+        self.stop_button.set_sensitive(False)
+        self.refresh_button.set_sensitive(True)
+        self.app_dropdown.set_sensitive(True)
+        if code == 0:
+            self.status.set_text("Stopped.")
+        else:
+            self.status.set_text(f"Stopped (exit {code}). See the message above.")
+        self.refresh_apps()
+        return False
+
+    def stop(self) -> None:
+        if self.child is None:
+            return
+        self.status.set_text("Stopping…")
+        self.child.terminate()
+
+    def _on_close(self, *_args) -> bool:
+        if self.child is not None:
+            self.child.terminate()
+            try:
+                self.child.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self.child.kill()
+        return False
+
+    def run(self) -> None:
+        self.app.run([])
+
+
+def main() -> int:
+    Picker().run()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

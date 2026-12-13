@@ -1,0 +1,17 @@
+[project]
+name = "livescribe"
+version = "0.1.0"
+description = "Per-application low-latency live captions for Linux, running your own Whisper model on Vulkan"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [{ name = "livescribe contributors" }]
+
+[project.scripts]
+livescribe = "livescribe.cli:main"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]

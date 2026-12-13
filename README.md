@@ -1,0 +1,147 @@
+# livescribe
+
+Low-latency live captions for **one application**, on your own Whisper model, with your own GPU.
+
+```
+$ livescribe list
+Firefox       3 streams   (1219) An Unthinkable Healing - YouTube | Merrily We Go (2026)
+Discord       1 stream    voice
+
+$ livescribe run --app Firefox
+```
+
+A transparent caption strip appears over your screen and follows whatever that application
+plays — a browser tab, a media player, a game — while the rest of your desktop audio is
+untouched.
+
+## Why another one
+
+Existing Linux caption tools each miss something:
+
+| | per-app | < 2 s | own model | GPU on AMD |
+|---|---|---|---|---|
+| Live Captions (GNOME) | no | yes | no | n/a |
+| Live Translation | via routing | ~2–3 s | yes | Vulkan |
+| Vibe | no | ~2–5 s | yes | Vulkan |
+| WhisperLiveKit | no | yes | yes | CUDA only |
+| **livescribe** | **yes** | **yes** | **yes** | **Vulkan** |
+
+## How it works
+
+```
+selected app ──► private null sink ──► loopback ──► your normal output (you still hear it)
+                        │
+                        └─ monitor ──► parec 16 kHz ──► rolling utterance window
+                                                              │
+                                                    whisper-server (Vulkan)
+                                                              │
+                                                    GTK4 layer-shell overlay
+```
+
+* **Per-app capture.** PipeWire's PulseAudio protocol has no per-stream capture: `parec
+  --device=<app>` silently records the default source. So livescribe gives the chosen app a
+  private sink, moves its streams there, loops the audio back to where it was, and records the
+  sink's monitor. All of that is automatic and restored on exit (including on Ctrl-C).
+* **Streaming.** A window that starts at the current utterance is decoded every 500 ms.
+  Whisper has no streaming mode, so the line is the current best hypothesis and is frozen when
+  speech pauses for 0.8 s. There is no word-level commitment yet: text near the end can change.
+* **Overlay.** GTK4 on the `wlr-layer-shell` overlay layer, click-through, two-line label.
+  On KDE, `libgtk4-layer-shell` must be preloaded before libwayland; the CLI does that itself.
+
+Measured on a Ryzen 9700X + Radeon RX 9070 XT (RADV, Mesa 26.3), `ggml-large-v3-turbo-q5_0`:
+
+* decode: **0.16–0.20 s** per window (up to 10 s of audio)
+* newest words on screen: **~0.2–0.7 s** after they are spoken (500 ms hop + decode)
+* a line is frozen **~1 s** after the speaker stops
+
+## Requirements
+
+* Linux with PipeWire and `pipewire-pulse` (PulseAudio-compatible), `parec`, `pactl`
+* Python 3.11+, PyGObject, GTK4, `gtk4-layer-shell`
+* A Wayland compositor that supports `wlr-layer-shell` (KWin, wlroots). X11 is not supported.
+* Vulkan (AMD RADV, Intel ANV, or NVIDIA) with `glslc`
+* A whisper.cpp ggml model
+
+On Arch/CachyOS:
+
+```bash
+sudo pacman -S python-gobject gtk4 gtk4-layer-shell libpulse pipewire-pulse cmake gcc glslc
+```
+
+## Build and run
+
+```bash
+git clone <this repo> livescribe
+cd livescribe
+
+# whisper.cpp + Vulkan, vendoring Vulkan/SPIR-V headers (no sudo, no system headers)
+./scripts/build_whisper.sh
+
+# a model (574 MB); any whisper.cpp ggml model works, put it here or pass --model
+./scripts/get_model.sh
+
+./bin/livescribe                    # picker window
+./bin/livescribe list               # what is playing
+./bin/livescribe run --app Firefox  # headless
+```
+
+The picker lists every application currently playing audio. Choose one, press **Start
+captions**, and the overlay appears; **Stop** restores the audio routing. It can also be launched
+straight into a session, which makes a convenient desktop shortcut:
+
+```bash
+./bin/livescribe picker --app Firefox --start
+```
+
+`Ctrl-C` stops the session, restores the audio routing and removes the private sink.
+
+Optional install:
+
+```bash
+python3 -m pip install --user -e .
+livescribe run --app mpv
+```
+
+## Options
+
+```
+livescribe run --app Firefox \
+  --model ~/.local/share/livescribe/models/ggml-large-v3-turbo-q5_0.bin \
+  --language en \
+  --window 10 --hop 0.5 \
+  --no-overlay
+```
+
+* `--language auto` lets Whisper detect it; `en` is the default.
+* `--window` is the longest context sent to the model; `--hop` is the decode interval.
+* `--no-overlay` prints committed lines in the terminal.
+
+`livescribe demo --file talk.wav --realtime` runs the whole pipeline over a file, without
+capturing audio — useful to try a model.
+
+## Models
+
+Any `ggml-*.bin` from [whisper.cpp](https://github.com/ggml-org/whisper.cpp) works, e.g.
+`ggml-large-v3-turbo-q5_0` (recommended), `ggml-large-v3`, `ggml-medium`, distil models.
+Put them in `~/.local/share/livescribe/models/` or pass `--model`.
+
+## Limitations
+
+* One application at a time. All of that application's streams move (every browser tab), not one
+  tab. Per-stream selection is a future feature.
+* Captions are revised as the window grows; only a pause freezes a line.
+* Utterances longer than `--window` (10 s) lose their beginning from later hypotheses.
+* Music and overlapping speakers produce unreliable text.
+* The overlay needs a layer-shell compositor. On KDE the preload is handled automatically; if
+  `gtk4-layer-shell` is missing, there is no overlay.
+* The picker only lists applications that are playing audio at that moment.
+
+## Roadmap
+
+* Per-stream selection (one tab, not the whole browser).
+* Word-level timestamp commitment for a steadier line.
+* Optional translation of the caption language.
+
+## License
+
+MIT.

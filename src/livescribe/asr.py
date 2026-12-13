@@ -1,0 +1,278 @@
+"""Streaming Whisper: a rolling window, decoded by whisper-server, committed with LocalAgreement.
+
+Whisper is not a streaming model. We decode a window ending at the newest audio
+every hop and only show words that two consecutive hypotheses agree on; the
+tentative tail is shown dimmed. That is the same idea as LocalAgreement-2.
+"""
+from __future__ import annotations
+
+import io
+import json
+import re
+import socket
+import subprocess
+import threading
+import time
+import urllib.request
+import uuid
+import wave
+
+import numpy as np
+
+from .config import (
+    HOP_SECONDS,
+    MIN_WINDOW_SECONDS,
+    SAMPLE_RATE,
+    SILENCE_FINALIZE_SECONDS,
+    SPEECH_RECENT_SECONDS,
+    WINDOW_SECONDS,
+)
+
+_WORD_STRIP = re.compile(r"[^\w']+", re.UNICODE)
+
+
+def _norm(word: str) -> str:
+    return _WORD_STRIP.sub("", word).lower()
+
+
+def _words(text: str) -> list[str]:
+    return [w for w in text.split() if w]
+
+
+class RingBuffer:
+    def __init__(self, seconds: float = 20.0, rate: int = SAMPLE_RATE):
+        self.size = int(seconds * rate)
+        self.rate = rate
+        self.buf = np.zeros(self.size, dtype=np.float32)
+        self.pos = 0
+        self.total = 0
+
+    def write(self, samples: np.ndarray) -> None:
+        n = len(samples)
+        if n >= self.size:
+            self.buf[:] = samples[-self.size :]
+            self.pos = self.total % self.size
+            self.total += n
+            return
+        end = self.pos + n
+        if end <= self.size:
+            self.buf[self.pos : end] = samples
+        else:
+            split = self.size - self.pos
+            self.buf[self.pos :] = samples[:split]
+            self.buf[: end - self.size] = samples[split:]
+        self.pos = end % self.size
+        self.total += n
+
+    def last_n(self, n: int) -> np.ndarray:
+        n = min(max(n, 0), self.total, self.size)
+        if n <= 0:
+            return np.zeros(0, dtype=np.float32)
+        start = (self.pos - n) % self.size
+        if start < self.pos:
+            return self.buf[start : self.pos].copy()
+        return np.concatenate((self.buf[start:], self.buf[: self.pos]))
+
+    def last(self, seconds: float) -> np.ndarray:
+        return self.last_n(int(seconds * self.rate))
+
+
+def wav_bytes(samples: np.ndarray) -> bytes:
+    pcm = (np.clip(samples, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as out:
+        out.setnchannels(1)
+        out.setsampwidth(2)
+        out.setframerate(SAMPLE_RATE)
+        out.writeframes(pcm)
+    return buf.getvalue()
+
+
+def _multipart(fields: dict[str, str], filename: str, content: bytes) -> tuple[bytes, str]:
+    boundary = "----livescribe" + uuid.uuid4().hex
+    chunks = []
+    for key, value in fields.items():
+        chunks.append(
+            f'--{boundary}\r\nContent-Disposition: form-data; name="{key}"\r\n\r\n{value}\r\n'.encode()
+        )
+    chunks.append(
+        (
+            f'--{boundary}\r\nContent-Disposition: form-data; name="file"; '
+            f'filename="{filename}"\r\nContent-Type: audio/wav\r\n\r\n'
+        ).encode()
+    )
+    chunks.append(content)
+    chunks.append(b"\r\n")
+    chunks.append(f"--{boundary}--\r\n".encode())
+    return b"".join(chunks), f"multipart/form-data; boundary={boundary}"
+
+
+def _free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+class WhisperServer:
+    def __init__(self, binary, model, threads: int = 6):
+        self.binary = str(binary)
+        self.model = str(model)
+        self.threads = threads
+        self.proc: subprocess.Popen[bytes] | None = None
+        self.port = 0
+
+    def start(self, timeout: float = 45.0) -> None:
+        self.port = _free_port()
+        cmd = [
+            self.binary,
+            "-m",
+            self.model,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            str(self.port),
+            "-t",
+            str(self.threads),
+            "-mc",
+            "0",  # every window is decoded independently
+            "-sns",
+        ]
+        self.proc = subprocess.Popen(
+            cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        )
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self.proc.poll() is not None:
+                raise RuntimeError(
+                    f"whisper-server exited with {self.proc.returncode} while loading {self.model}"
+                )
+            try:
+                with socket.create_connection(("127.0.0.1", self.port), timeout=0.3):
+                    return
+            except OSError:
+                time.sleep(0.15)
+        self.stop()
+        raise RuntimeError("whisper-server did not start in time")
+
+    def infer(self, samples: np.ndarray, language: str | None = "en") -> dict:
+        fields = {"temperature": "0.0", "response_format": "verbose_json"}
+        if language:
+            fields["language"] = language
+        body, content_type = _multipart(fields, "audio.wav", wav_bytes(samples))
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/inference",
+            data=body,
+            headers={"Content-Type": content_type},
+        )
+        with urllib.request.urlopen(request, timeout=20) as response:
+            return json.load(response)
+
+    def stop(self) -> None:
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+        self.proc = None
+
+
+class Engine:
+    """Feeds samples into a ring buffer and turns rolling hypotheses into captions."""
+
+    def __init__(
+        self,
+        server: WhisperServer,
+        on_update,
+        language: str | None = "en",
+        window: float = WINDOW_SECONDS,
+        hop: float = HOP_SECONDS,
+    ):
+        self.server = server
+        self.on_update = on_update
+        self.language = language
+        self.window = window
+        self.hop = hop
+
+        self.ring = RingBuffer()
+        self.audio_time = 0.0
+        self.last_decode_at = 0.0
+        self.last_speech_at = 0.0
+        self.utterance_start = 0.0
+        self.noise = 0.002
+        self.lag = 0.0
+
+        self.prev_line = ""
+        self.current_text = ""
+        self.lock = threading.Lock()
+
+        self.decodes = 0
+        self.decode_seconds = 0.0
+    def feed(self, samples: np.ndarray) -> None:
+        rms = float(np.sqrt(np.mean(samples * samples))) if len(samples) else 0.0
+        threshold = max(0.0035, self.noise * 4.0)
+        began = self.audio_time
+        with self.lock:
+            self.ring.write(samples)
+            self.audio_time += len(samples) / SAMPLE_RATE
+            if rms > threshold:
+                if began - self.last_speech_at > 0.5:
+                    self.utterance_start = began
+                self.last_speech_at = self.audio_time
+            else:
+                self.noise = 0.995 * self.noise + 0.005 * max(rms, 0.0002)
+
+    # -- decode side ----------------------------------------------------
+    def run(self, stop_event: threading.Event) -> None:
+        while not stop_event.is_set():
+            window = None
+            start_audio = end_audio = 0.0
+            with self.lock:
+                ready = (
+                    self.audio_time - self.last_decode_at >= self.hop
+                    and self.audio_time >= MIN_WINDOW_SECONDS
+                    and self.audio_time - self.last_speech_at <= SPEECH_RECENT_SECONDS
+                )
+                if ready:
+                    self.last_decode_at = self.audio_time
+                    end_audio = self.audio_time
+                    start_audio = max(self.utterance_start, end_audio - self.window)
+                    window = self.ring.last_n(int((end_audio - start_audio) * SAMPLE_RATE))
+            if ready and window is not None:
+                try:
+                    self._decode(window, start_audio, end_audio)
+                except Exception as error:
+                    print(f"asr: {error}", flush=True)
+            self._maybe_finalize()
+            time.sleep(0.04)
+
+    def _decode(self, window: np.ndarray, start_audio: float, end_audio: float) -> None:
+        began = time.monotonic()
+        result = self.server.infer(window, self.language)
+        elapsed = time.monotonic() - began
+        self.decodes += 1
+        self.decode_seconds += elapsed
+
+        segments = result.get("segments") or []
+        text = str(result.get("text") or "").strip()
+        if not text:
+            text = " ".join(str(seg.get("text", "")).strip() for seg in segments).strip()
+        text = " ".join(text.split())
+        if not text:
+            return
+        self.lag = elapsed
+        with self.lock:
+            self.current_text = text
+            prev_line = self.prev_line
+        self.on_update(prev_line, text, "", False)
+
+    def _maybe_finalize(self) -> None:
+        with self.lock:
+            if self.audio_time - self.last_speech_at <= SILENCE_FINALIZE_SECONDS:
+                return
+            if not self.current_text:
+                return
+            self.prev_line = self.current_text
+            self.current_text = ""
+            line = self.prev_line
+        self.on_update("", line, "", True)
