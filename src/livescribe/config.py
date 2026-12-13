@@ -26,6 +26,7 @@ UI_DEFAULTS = {
     "font": "Sans",
     "font_size": 30,
     "opacity": 0.78,
+    "pause": 0.45,
 }
 
 
@@ -52,7 +53,9 @@ def save_ui(**changes) -> None:
 WINDOW_SECONDS = 10.0
 HOP_SECONDS = 0.5
 MIN_WINDOW_SECONDS = 1.0
-SILENCE_FINALIZE_SECONDS = 0.8
+SILENCE_FINALIZE_SECONDS = 0.45
+MAX_UTTERANCE_SECONDS = 12.0
+STALE_RESET_DECODES = 3
 SPEECH_RECENT_SECONDS = 2.5
 
 

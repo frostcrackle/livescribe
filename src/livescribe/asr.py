@@ -22,10 +22,12 @@ import numpy as np
 
 from .config import (
     HOP_SECONDS,
+    MAX_UTTERANCE_SECONDS,
     MIN_WINDOW_SECONDS,
     SAMPLE_RATE,
     SILENCE_FINALIZE_SECONDS,
     SPEECH_RECENT_SECONDS,
+    STALE_RESET_DECODES,
     WINDOW_SECONDS,
 )
 
@@ -215,12 +217,14 @@ class Engine:
         language: str | None = "en",
         window: float = WINDOW_SECONDS,
         hop: float = HOP_SECONDS,
+        pause: float = SILENCE_FINALIZE_SECONDS,
     ):
         self.server = server
         self.on_update = on_update
         self.language = language
         self.window = window
         self.hop = hop
+        self.pause = pause
 
         self.ring = RingBuffer()
         self.audio_time = 0.0
@@ -233,6 +237,8 @@ class Engine:
         self.prev_line = ""
         self.current_text = ""
         self.current_display = ""
+        self.stale_decodes = 0
+        self.closed = False
         self.lock = threading.Lock()
 
         self.decodes = 0
@@ -248,6 +254,7 @@ class Engine:
                 if began - self.last_speech_at > 0.5:
                     self.utterance_start = began
                 self.last_speech_at = self.audio_time
+                self.closed = False
             else:
                 self.noise = 0.995 * self.noise + 0.005 * max(rms, 0.0002)
 
@@ -261,6 +268,7 @@ class Engine:
                     self.audio_time - self.last_decode_at >= self.hop
                     and self.audio_time >= MIN_WINDOW_SECONDS
                     and self.audio_time - self.last_speech_at <= SPEECH_RECENT_SECONDS
+                    and not self.closed
                 )
                 if ready:
                     self.last_decode_at = self.audio_time
@@ -273,6 +281,10 @@ class Engine:
                 except Exception as error:
                     print(f"asr: {error}", flush=True)
             self._maybe_finalize()
+            with self.lock:
+                overlong = self.audio_time - self.utterance_start > MAX_UTTERANCE_SECONDS
+            if overlong:
+                self._force_finalize()
             time.sleep(0.04)
 
     def _decode(self, window: np.ndarray, start_audio: float, end_audio: float) -> None:
@@ -282,10 +294,28 @@ class Engine:
         self.decodes += 1
         self.decode_seconds += elapsed
 
-        segments = result.get("segments") or []
-        text = str(result.get("text") or "").strip()
+        raw_segments = result.get("segments") or []
+        # Hallucinations live on silent stretches ("Thank you." at the end of a
+        # window). Check each segment's own audio, not the window's average.
+        segments = []
+        floor = max(0.0022, self.noise * 2.5)
+        for seg in raw_segments:
+            if float(seg.get("no_speech_prob", 0.0)) >= 0.8:
+                continue
+            start_s = max(0.0, float(seg.get("start", 0.0)))
+            end_s = float(seg.get("end", start_s))
+            a = int(start_s * SAMPLE_RATE)
+            b = min(len(window), int(end_s * SAMPLE_RATE))
+            if b > a:
+                seg_rms = float(np.sqrt(np.mean(window[a:b] ** 2)))
+                if seg_rms < floor:
+                    continue
+            segments.append(seg)
+        if raw_segments and not segments:
+            return
+        text = " ".join(str(seg.get("text", "")).strip() for seg in segments).strip()
         if not text:
-            text = " ".join(str(seg.get("text", "")).strip() for seg in segments).strip()
+            text = str(result.get("text") or "").strip()
         text = " ".join(text.split())
         rms = float(np.sqrt(np.mean(window * window))) if len(window) else 0.0
         if os.environ.get("LIVESCRIBE_DEBUG"):
@@ -301,19 +331,54 @@ class Engine:
         self.lag = elapsed
         with self.lock:
             self.current_text = text
-            self.current_display = _display_merge(self.current_display, text)
+            merged = _display_merge(self.current_display, text)
+            if merged == self.current_display and text != self.current_display:
+                # The hypothesis no longer overlaps what is shown (a revision or a
+                # window that moved past it). Hold briefly, then catch up rather
+                # than freeze until the next pause.
+                self.stale_decodes += 1
+                if self.stale_decodes >= STALE_RESET_DECODES:
+                    merged = text
+                    self.stale_decodes = 0
+            else:
+                self.stale_decodes = 0
+            self.current_display = merged
             shown = self.current_display
             prev_line = self.prev_line
         self.on_update(prev_line, shown, "", False)
 
     def _maybe_finalize(self) -> None:
         with self.lock:
-            if self.audio_time - self.last_speech_at <= SILENCE_FINALIZE_SECONDS:
-                return
             if not self.current_text:
+                return
+            probe = (self.current_text or self.current_display).rstrip()
+            ended = probe.endswith((".", "!", "?"))
+            # End a sentence at a short pause, but do not chop a phrase in half:
+            # without sentence punctuation wait for a real stop (or the cap).
+            limit = self.pause if ended else max(1.0, self.pause * 2)
+            if self.audio_time - self.last_speech_at <= limit:
                 return
             self.prev_line = self.current_text
             line = self.current_display or self.current_text
             self.current_text = ""
             self.current_display = ""
+            self.stale_decodes = 0
+            self.closed = True
+            # Next utterance starts after this pause, not where the old one began.
+            self.utterance_start = self.audio_time
+        self.on_update("", line, "", True)
+
+    def _force_finalize(self) -> None:
+        """Close a line that has run too long even if the speaker never pauses."""
+        with self.lock:
+            if not (self.current_text or self.current_display):
+                self.utterance_start = self.audio_time
+                return
+            self.prev_line = self.current_text
+            line = self.current_display or self.current_text
+            self.current_text = ""
+            self.current_display = ""
+            self.stale_decodes = 0
+            self.closed = True
+            self.utterance_start = self.audio_time
         self.on_update("", line, "", True)

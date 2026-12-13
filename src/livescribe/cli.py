@@ -125,6 +125,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         language=args.language or None,
         window=args.window,
         hop=args.hop,
+        pause=args.pause,
     )
     tap = PortTap(app_name, engine.feed)
     tap.start()
@@ -212,7 +213,14 @@ def cmd_demo(args: argparse.Namespace) -> int:
             last_shown = line
             print(f"[{engine.audio_time:7.2f}s  lag {engine.lag:4.2f}s] {line}", flush=True)
 
-    engine = Engine(server, on_update, language=args.language or None, window=args.window, hop=args.hop)
+    engine = Engine(
+        server,
+        on_update,
+        language=args.language or None,
+        window=args.window,
+        hop=args.hop,
+        pause=args.pause,
+    )
     worker = threading.Thread(target=engine.run, args=(stop,), daemon=True)
     worker.start()
 
@@ -300,6 +308,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--language", "-l", default="en", help="spoken language (default: en)")
     p_run.add_argument("--window", type=float, default=config.WINDOW_SECONDS, help="decode window in seconds")
     p_run.add_argument("--hop", type=float, default=config.HOP_SECONDS, help="decode interval in seconds")
+    p_run.add_argument("--pause", type=float, default=config.SILENCE_FINALIZE_SECONDS,
+                       help="silence in seconds that ends a caption line")
     p_run.add_argument("--threads", type=int, default=6, help="whisper threads")
     p_run.add_argument("--no-overlay", action="store_true", help="print captions instead of drawing them")
     p_run.add_argument("--screen", type=int, help="monitor index (default: from config)")
@@ -318,6 +328,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_demo.add_argument("--language", "-l", default="en")
     p_demo.add_argument("--window", type=float, default=config.WINDOW_SECONDS)
     p_demo.add_argument("--hop", type=float, default=config.HOP_SECONDS)
+    p_demo.add_argument("--pause", type=float, default=config.SILENCE_FINALIZE_SECONDS)
     p_demo.add_argument("--threads", type=int, default=6)
     p_demo.add_argument("--no-overlay", action="store_true")
     p_demo.add_argument("--realtime", action="store_true", help="feed at playback speed (default: as fast as possible)")

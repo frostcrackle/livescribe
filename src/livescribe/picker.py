@@ -59,7 +59,7 @@ class Picker:
 
         window = Gtk.ApplicationWindow(application=app)
         window.set_title("livescribe")
-        window.set_default_size(700, 580)
+        window.set_default_size(700, 640)
 
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         outer.set_margin_top(18)
@@ -158,6 +158,17 @@ class Picker:
         self.size_dropdown.connect("notify::selected", self._style_changed)
         self.opacity_scale.connect("value-changed", self._style_changed)
 
+        grid.attach(self._label("Pause"), 0, 7, 1, 1)
+        self.pauses = [0.3, 0.4, 0.45, 0.5, 0.7, 1.0]
+        self.pause_dropdown = Gtk.DropDown.new_from_strings(
+            [f"{pause:g} s" for pause in self.pauses]
+        )
+        if float(self.ui["pause"]) in self.pauses:
+            self.pause_dropdown.set_selected(self.pauses.index(float(self.ui["pause"])))
+        self.pause_dropdown.set_tooltip_text("Silence that ends a caption line; applies on next start")
+        self.pause_dropdown.connect("notify::selected", self._pause_changed)
+        grid.attach(self.pause_dropdown, 1, 7, 2, 1)
+
         outer.append(grid)
 
         buttons = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
@@ -233,6 +244,13 @@ class Picker:
                 names.remove("Sans")
             names.insert(0, "Sans")
         return names
+
+    def _pause_changed(self, *_args) -> None:
+        if self._suppress:
+            return
+        pause = self.pauses[self.pause_dropdown.get_selected()]
+        self.ui["pause"] = pause
+        config.save_ui(pause=pause)
 
     def _style_changed(self, *_args) -> None:
         if self._suppress:
@@ -427,6 +445,8 @@ class Picker:
             str(self.ui["font_size"]),
             "--opacity",
             str(self.ui["opacity"]),
+            "--pause",
+            str(self.ui["pause"]),
         ]
 
         env = os.environ.copy()

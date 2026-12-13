@@ -46,8 +46,12 @@ selected app ──► its normal sink ──► your speakers (untouched)
 * **Streaming, without jumping.** A window that starts at the current utterance is decoded every
   500 ms. The caption only ever grows: a hypothesis that extends what is shown replaces it, a
   shorter one is ignored, and a hypothesis that starts mid-line is stitched on by its overlap.
-  The committed text is wrapped to the strip and only its last two lines are drawn, so text
-  already on screen does not move when new words arrive.
+  If it falls behind, it catches up after a few decodes instead of freezing. The committed text
+  is wrapped to the strip and only its last two lines are drawn, so text already on screen does
+  not move when new words arrive.
+* **Line endings.** A short pause (0.45 s by default) ends a line when the text ends like a
+  sentence; without punctuation it waits for a real stop, and any line is closed after 12 s even
+  in non-stop speech. This copes with jump-cut video, where natural pauses are edited out.
 * **Overlay.** GTK4 on the `wlr-layer-shell` overlay layer, click-through, two-line label.
   On KDE, `libgtk4-layer-shell` must be preloaded before libwayland; the CLI does that itself.
 
@@ -91,7 +95,8 @@ cd livescribe
 The picker lists every application currently playing audio. Choose one, press **Start
 captions**, and the overlay appears; **Stop** ends it. Pick the monitor and position in the same
 window; the arrow buttons move the overlay live and the choice is remembered for next time.
-Font, size and background opacity are in the same window, and their changes apply live. It can
+Font, size and background opacity are in the same window, and their changes apply live. The
+Pause control tunes how much silence ends a line; it applies to the next Start. It can
 also be launched straight into a session, which makes a convenient desktop shortcut:
 
 ```bash
@@ -113,13 +118,15 @@ livescribe run --app mpv
 livescribe run --app Firefox \
   --model ~/.local/share/livescribe/models/ggml-large-v3-turbo-q5_0.bin \
   --language en \
-  --window 10 --hop 0.5 \
+  --window 10 --hop 0.5 --pause 0.45 \
   --font "Sans" --font-size 30 --opacity 0.78 \
   --no-overlay
 ```
 
 * `--language auto` lets Whisper detect it; `en` is the default.
 * `--window` is the longest context sent to the model; `--hop` is the decode interval.
+* `--pause` is the silence that ends a caption line (the picker exposes it too; it applies to
+  the next Start).
 * `--no-overlay` prints committed lines in the terminal.
 * `--font`, `--font-size` and `--opacity` set the caption style; the picker edits the same values.
 
