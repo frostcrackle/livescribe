@@ -47,12 +47,14 @@ selected app ──► its normal sink ──► your speakers (untouched)
 * **Transcripts and sound tags.** Finalized lines and sound events can be appended to a text file
   (the picker saves one per session by default). A small AudioSet tagger labels non-speech events
   such as `[music]`, `[cough]`, `[throat clearing]`, `[laughter]`, `[sneeze]` and `[applause]`.
-* **Streaming, without jumping.** A window that starts at the current utterance is decoded every
-  500 ms. The caption only ever grows: a hypothesis that extends what is shown replaces it, a
-  shorter one is ignored, and a hypothesis that starts mid-line is stitched on by its overlap.
-  If it falls behind, it catches up after a few decodes instead of freezing. The committed text
-  is wrapped to the strip and only its last two lines are drawn, so text already on screen does
-  not move when new words arrive.
+* **Utterance decoding (default).** Silero VAD cuts the audio at pauses; each whole utterance is
+  decoded once with full context. Nothing is merged, re-flowed or rewritten: a line appears when
+  the speaker pauses (plus ~0.2 s decode), and `[music]`/`[cough]` tags fill non-speech gaps.
+  On a 2-minute *Tears of Steel* dialogue window this measured **20.4% WER** against the official
+  subtitles — the same as a full-context decode (21.2%), and far better than sliding-window
+  streaming.
+* **Streaming fallback.** `--streaming` keeps the old lower-latency sliding-window engine for
+  material where waiting for a pause is unacceptable.
 * **Line endings.** A short pause (0.45 s by default) ends a line when the text ends like a
   sentence; without punctuation it waits for a real stop, and any line is closed after 12 s even
   in non-stop speech. This copes with jump-cut video, where natural pauses are edited out.
@@ -100,8 +102,9 @@ The picker lists every application currently playing audio. Choose one, press **
 captions**, and the overlay appears; **Stop** ends it. Pick the monitor and position in the same
 window; the arrow buttons move the overlay live and the choice is remembered for next time.
 Font, size and background opacity are in the same window, and their changes apply live. The
-Pause control tunes how much silence ends a line; it applies to the next Start. Choose **All
-audio output** in the application list to caption everything playing on the default output.
+Pause control tunes how much silence ends a line; it applies to the next Start. The **Engine**
+control chooses utterance decoding (accurate, the default) or streaming (lower latency). Choose
+**All audio output** in the application list to caption everything playing on the default output.
 **Save transcript** writes finalized lines and sound tags to
 `~/.local/share/livescribe/transcripts/`; the **Transcripts** button opens that folder. It can
 also be launched straight into a session, which makes a convenient desktop shortcut:
@@ -133,11 +136,14 @@ livescribe run --app Firefox \
 * `--language auto` lets Whisper detect it; `en` is the default.
 * `--window` is the longest context sent to the model; `--hop` is the decode interval.
 * `--pause` is the silence that ends a caption line (the picker exposes it too; it applies to
-  the next Start).
+  the next Start). In utterance mode it is the VAD pause that closes an utterance.
+* `--streaming` selects the old sliding-window engine; the picker's **Engine** control does the
+  same.
 * `--no-overlay` prints committed lines in the terminal.
 * `--font`, `--font-size` and `--opacity` set the caption style; the picker edits the same values.
 * `--all` captures the whole default output instead of one application.
 * `--save FILE` appends finalized lines and sound tags to a text file.
+* `--device SOURCE` captures a specific monitor instead of the default one.
 
 `livescribe demo --file talk.wav --realtime` runs the whole pipeline over a file, without
 capturing audio — useful to try a model.
@@ -152,6 +158,8 @@ Zipformer model. Install it into the project venv:
 ```
 
 Without it, transcription works exactly as before; only the sound tags are missing.
+GTCRN speech enhancement is also available (`scripts/enhance.py`) but is not applied by default:
+on the test film it cleaned the background noise and *lowered* accuracy (28.3% vs 20.4% WER).
 
 ## Models
 

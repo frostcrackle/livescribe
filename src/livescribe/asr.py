@@ -145,10 +145,12 @@ def _free_port() -> int:
 
 
 class WhisperServer:
-    def __init__(self, binary, model, threads: int = 6):
+    def __init__(self, binary, model, threads: int = 6, beam_size: int | None = None, prompt: str = ""):
         self.binary = str(binary)
         self.model = str(model)
         self.threads = threads
+        self.beam_size = beam_size
+        self.prompt = prompt
         self.proc: subprocess.Popen[bytes] | None = None
         self.port = 0
 
@@ -168,6 +170,10 @@ class WhisperServer:
             "0",  # every window is decoded independently
             "-sns",
         ]
+        if self.beam_size:
+            cmd += ["-bs", str(self.beam_size)]
+        if self.prompt:
+            cmd += ["--prompt", self.prompt]
         self.proc = subprocess.Popen(
             cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
         )
@@ -221,6 +227,10 @@ class Engine:
         pause: float = SILENCE_FINALIZE_SECONDS,
         tagger=None,
         on_event=None,
+        stale_reset: int = STALE_RESET_DECODES,
+        final_hypothesis: bool = False,
+        always_decode: bool = False,
+        filters: bool = True,
     ):
         self.server = server
         self.on_update = on_update
@@ -228,6 +238,10 @@ class Engine:
         self.window = window
         self.hop = hop
         self.pause = pause
+        self.stale_reset = stale_reset
+        self.final_hypothesis = final_hypothesis
+        self.always_decode = always_decode
+        self.filters = filters
         self.tagger = tagger
         self.on_event = on_event
         self.last_sound_check = 0.0
@@ -278,15 +292,21 @@ class Engine:
                 ready = (
                     self.audio_time - self.last_decode_at >= self.hop
                     and self.audio_time >= MIN_WINDOW_SECONDS
-                    and self.audio_time - self.last_speech_at <= SPEECH_RECENT_SECONDS
-                    and not self.closed
-                    and not self.non_speech
                 )
+                if not self.always_decode:
+                    ready = (
+                        ready
+                        and self.audio_time - self.last_speech_at <= SPEECH_RECENT_SECONDS
+                        and not self.closed
+                        and not self.non_speech
+                    )
                 if ready:
                     self.last_decode_at = self.audio_time
                     end_audio = self.audio_time
                     start_audio = max(self.utterance_start, end_audio - self.window)
                     window = self.ring.last_n(int((end_audio - start_audio) * SAMPLE_RATE))
+                    if self.always_decode and float(np.sqrt(np.mean(window * window))) < 0.0015:
+                        ready = False
             if ready and window is not None:
                 try:
                     self._decode(window, start_audio, end_audio)
@@ -307,37 +327,41 @@ class Engine:
         self.decode_seconds += elapsed
 
         raw_segments = result.get("segments") or []
-        # Hallucinations live on silent stretches ("Thank you." at the end of a
-        # window). Check each segment's own audio, not the window's average.
-        segments = []
-        floor = max(0.0022, self.noise * 2.5)
-        for seg in raw_segments:
-            if float(seg.get("no_speech_prob", 0.0)) >= 0.8:
-                continue
-            start_s = max(0.0, float(seg.get("start", 0.0)))
-            end_s = float(seg.get("end", start_s))
-            a = int(start_s * SAMPLE_RATE)
-            b = min(len(window), int(end_s * SAMPLE_RATE))
-            if b > a:
-                seg_rms = float(np.sqrt(np.mean(window[a:b] ** 2)))
-                if seg_rms < floor:
-                    continue
-            segments.append(seg)
-        if raw_segments and not segments:
-            return
-        text = " ".join(str(seg.get("text", "")).strip() for seg in segments).strip()
-        if not text:
-            text = str(result.get("text") or "").strip()
-        text = " ".join(text.split())
         rms = float(np.sqrt(np.mean(window * window))) if len(window) else 0.0
+        if self.filters:
+            # Hallucinations live on silent stretches ("Thank you." at the end of a
+            # window). Check each segment's own audio, not the window's average.
+            segments = []
+            floor = max(0.0022, self.noise * 2.5)
+            for seg in raw_segments:
+                if float(seg.get("no_speech_prob", 0.0)) >= 0.8:
+                    continue
+                start_s = max(0.0, float(seg.get("start", 0.0)))
+                end_s = float(seg.get("end", start_s))
+                a = int(start_s * SAMPLE_RATE)
+                b = min(len(window), int(end_s * SAMPLE_RATE))
+                if b > a:
+                    seg_rms = float(np.sqrt(np.mean(window[a:b] ** 2)))
+                    if seg_rms < floor:
+                        continue
+                segments.append(seg)
+            if raw_segments and not segments:
+                return
+            text = " ".join(str(seg.get("text", "")).strip() for seg in segments).strip()
+            if not text:
+                text = str(result.get("text") or "").strip()
+            no_speech = [float(seg.get("no_speech_prob", 0.0)) for seg in segments]
+            if rms < 0.0015:
+                return
+            if no_speech and min(no_speech) > 0.75 and rms < 0.004:
+                return
+        else:
+            text = " ".join(str(result.get("text") or "").strip().split())
+            if rms < 0.0008:
+                return
+        text = " ".join(text.split())
         if os.environ.get("LIVESCRIBE_DEBUG"):
             print(f"debug: win={len(window)/SAMPLE_RATE:.1f}s rms={rms:.4f} text={text[:60]!r}", flush=True)
-        # Whisper invents "Thank you." and similar lines on silence; never show them.
-        no_speech = [float(seg.get("no_speech_prob", 0.0)) for seg in segments]
-        if rms < 0.0015:
-            return
-        if no_speech and min(no_speech) > 0.75 and rms < 0.004:
-            return
         if not text:
             return
         self.lag = elapsed
@@ -349,7 +373,7 @@ class Engine:
                 # window that moved past it). Hold briefly, then catch up rather
                 # than freeze until the next pause.
                 self.stale_decodes += 1
-                if self.stale_decodes >= STALE_RESET_DECODES:
+                if self.stale_reset > 0 and self.stale_decodes >= self.stale_reset:
                     merged = text
                     self.stale_decodes = 0
             else:
@@ -371,7 +395,11 @@ class Engine:
             if self.audio_time - self.last_speech_at <= limit:
                 return
             self.prev_line = self.current_text
-            line = self.current_display or self.current_text
+            line = (
+                self.current_text
+                if self.final_hypothesis and self.current_text
+                else (self.current_display or self.current_text)
+            )
             self.current_text = ""
             self.current_display = ""
             self.stale_decodes = 0
@@ -379,6 +407,10 @@ class Engine:
             # Next utterance starts after this pause, not where the old one began.
             self.utterance_start = self.audio_time
         self.on_update("", line, "", True)
+
+    def finish(self) -> None:
+        """Close the last line at end of input (offline runs)."""
+        self._force_finalize()
 
     def _maybe_sound(self) -> None:
         now = self.audio_time
@@ -430,7 +462,11 @@ class Engine:
                 self.utterance_start = self.audio_time
                 return
             self.prev_line = self.current_text
-            line = self.current_display or self.current_text
+            line = (
+                self.current_text
+                if self.final_hypothesis and self.current_text
+                else (self.current_display or self.current_text)
+            )
             self.current_text = ""
             self.current_display = ""
             self.stale_decodes = 0

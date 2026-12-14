@@ -29,6 +29,7 @@ UI_DEFAULTS = {
     "opacity": 0.78,
     "pause": 0.45,
     "save": True,
+    "engine": "utterance",
 }
 
 

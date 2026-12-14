@@ -60,7 +60,7 @@ class Picker:
 
         window = Gtk.ApplicationWindow(application=app)
         window.set_title("livescribe")
-        window.set_default_size(700, 640)
+        window.set_default_size(700, 690)
 
         outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         outer.set_margin_top(18)
@@ -170,6 +170,15 @@ class Picker:
         self.pause_dropdown.connect("notify::selected", self._pause_changed)
         grid.attach(self.pause_dropdown, 1, 7, 2, 1)
 
+        grid.attach(self._label("Engine"), 0, 8, 1, 1)
+        self.engine_dropdown = Gtk.DropDown.new_from_strings(
+            ["Utterance (accurate)", "Streaming (low latency)"]
+        )
+        self.engine_dropdown.set_selected(0 if self.ui.get("engine", "utterance") == "utterance" else 1)
+        self.engine_dropdown.set_tooltip_text("Applies on next start")
+        self.engine_dropdown.connect("notify::selected", self._engine_changed)
+        grid.attach(self.engine_dropdown, 1, 8, 2, 1)
+
         outer.append(grid)
 
         buttons = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
@@ -253,6 +262,13 @@ class Picker:
                 names.remove("Sans")
             names.insert(0, "Sans")
         return names
+
+    def _engine_changed(self, *_args) -> None:
+        if self._suppress:
+            return
+        engine = "utterance" if self.engine_dropdown.get_selected() == 0 else "streaming"
+        self.ui["engine"] = engine
+        config.save_ui(engine=engine)
 
     def _pause_changed(self, *_args) -> None:
         if self._suppress:
@@ -452,6 +468,8 @@ class Picker:
         language = self.language.get_text().strip()
         if language:
             cmd += ["--language", language]
+        if self.engine_dropdown.get_selected() == 1:
+            cmd += ["--streaming"]
         if self.save_check.get_active():
             config.TRANSCRIPT_DIR.mkdir(parents=True, exist_ok=True)
             stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
