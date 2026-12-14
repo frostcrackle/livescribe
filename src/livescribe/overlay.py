@@ -53,7 +53,7 @@ class Overlay:
         font: str = "Sans",
         font_size: int = 30,
         opacity: float = 0.78,
-        width: int = 1100,
+        width: int = 900,
         app_id: str = "io.github.livescribe.Overlay",
     ):
         self.position = position if position in POSITIONS else "bottom-center"
@@ -154,16 +154,25 @@ class Overlay:
         self._apply_placement()
 
         window.connect("realize", self._on_realize)
+        window.connect("notify::default-width", lambda *_: self._punch_through())
+        window.connect("notify::default-height", lambda *_: self._punch_through())
+        window.connect("map", lambda *_: self._punch_through())
         window.present()
+        GLib.idle_add(self._punch_through)
         self._start_socket()
 
     def _on_realize(self, window: Gtk.Window) -> None:
+        self._punch_through()
+
+    def _punch_through(self) -> bool:
+        """Keep the whole surface click-through, including after a resize."""
         try:
-            surface = window.get_surface()
+            surface = self.window.get_surface() if self.window is not None else None
             if surface is not None:
                 surface.set_input_region(cairo.Region())
         except Exception as error:
             print(f"overlay: click-through unavailable: {error}", flush=True)
+        return False
 
     def _monitors(self):
         display = Gdk.Display.get_default()
@@ -203,12 +212,11 @@ class Overlay:
 
         if horizontal == "center":
             geometry = self._monitor_geometry()
-            width = max(400, (geometry.width if geometry else 2560) - 240)
-            self.window.set_default_size(width, -1)
+            monitor_width = geometry.width if geometry else 2560
+            left = max(0, (monitor_width - self.box_width) // 2 + self.dx)
+            self.window.set_default_size(self.box_width, -1)
             LayerShell.set_anchor(self.window, LayerShell.Edge.LEFT, True)
-            LayerShell.set_anchor(self.window, LayerShell.Edge.RIGHT, True)
-            LayerShell.set_margin(self.window, LayerShell.Edge.LEFT, max(0, 120 + self.dx))
-            LayerShell.set_margin(self.window, LayerShell.Edge.RIGHT, max(0, 120 - self.dx))
+            LayerShell.set_margin(self.window, LayerShell.Edge.LEFT, left)
         elif horizontal == "left":
             self.window.set_default_size(self.box_width, -1)
             LayerShell.set_anchor(self.window, LayerShell.Edge.LEFT, True)
@@ -344,6 +352,9 @@ class Overlay:
         if not chunks:
             chunks = [committed]
         shown = "\n".join(chunks[-2:])
+        import os
+        if os.environ.get("LIVESCRIBE_DEBUG"):
+            print("overlay text:", repr(committed[:50]), "lines", len(lines), "chunks", len(chunks), "shown", repr(shown[:60]), flush=True)
         if shown != self._last_shown:
             self._last_shown = shown
             self.label.set_text(shown)

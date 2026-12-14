@@ -20,6 +20,7 @@ import wave
 
 import numpy as np
 
+from .sounds import TAG_LABELS
 from .config import (
     HOP_SECONDS,
     MAX_UTTERANCE_SECONDS,
@@ -218,6 +219,8 @@ class Engine:
         window: float = WINDOW_SECONDS,
         hop: float = HOP_SECONDS,
         pause: float = SILENCE_FINALIZE_SECONDS,
+        tagger=None,
+        on_event=None,
     ):
         self.server = server
         self.on_update = on_update
@@ -225,6 +228,12 @@ class Engine:
         self.window = window
         self.hop = hop
         self.pause = pause
+        self.tagger = tagger
+        self.on_event = on_event
+        self.last_sound_check = 0.0
+        self.last_sound_tag = ""
+        self.last_sound_at = -10.0
+        self.non_speech = False
 
         self.ring = RingBuffer()
         self.audio_time = 0.0
@@ -250,7 +259,7 @@ class Engine:
         with self.lock:
             self.ring.write(samples)
             self.audio_time += len(samples) / SAMPLE_RATE
-            if rms > threshold:
+            if rms > threshold and not self.non_speech:
                 if began - self.last_speech_at > 0.5:
                     self.utterance_start = began
                 self.last_speech_at = self.audio_time
@@ -261,6 +270,8 @@ class Engine:
     # -- decode side ----------------------------------------------------
     def run(self, stop_event: threading.Event) -> None:
         while not stop_event.is_set():
+            if self.tagger is not None and self.on_event is not None:
+                self._maybe_sound()
             window = None
             start_audio = end_audio = 0.0
             with self.lock:
@@ -269,6 +280,7 @@ class Engine:
                     and self.audio_time >= MIN_WINDOW_SECONDS
                     and self.audio_time - self.last_speech_at <= SPEECH_RECENT_SECONDS
                     and not self.closed
+                    and not self.non_speech
                 )
                 if ready:
                     self.last_decode_at = self.audio_time
@@ -367,6 +379,49 @@ class Engine:
             # Next utterance starts after this pause, not where the old one began.
             self.utterance_start = self.audio_time
         self.on_update("", line, "", True)
+
+    def _maybe_sound(self) -> None:
+        now = self.audio_time
+        if now - self.last_sound_check < 0.8:
+            return
+        self.last_sound_check = now
+        with self.lock:
+            window = self.ring.last(1.0)
+        if len(window) < int(SAMPLE_RATE * 0.8):
+            return
+        if float(np.sqrt(np.mean(window * window))) < 0.0025:
+            return
+        try:
+            events = self.tagger.events(window)
+        except Exception as error:
+            print(f"sound: {error}", flush=True)
+            self.tagger = None
+            return
+        speech = next((prob for name, prob in events if name == "Speech"), 0.0)
+        event = next(
+            ((name, prob) for name, prob in events if name in TAG_LABELS and prob >= 0.5),
+            None,
+        )
+        if event is not None and speech < 0.15:
+            # Music/cough/etc, not speech: stop Whisper decoding over it so it
+            # cannot transcribe lyrics or hallucinate lines.
+            with self.lock:
+                self.non_speech = True
+                self.last_speech_at = now - 100.0
+                self.current_text = ""
+                self.current_display = ""
+                self.closed = True
+                self.stale_decodes = 0
+            tag = TAG_LABELS[event[0]]
+            if tag != self.last_sound_tag or now - self.last_sound_at >= 4.0:
+                self.last_sound_tag = tag
+                self.last_sound_at = now
+                self.on_event(tag)
+        elif speech >= 0.3:
+            with self.lock:
+                self.non_speech = False
+                self.last_speech_at = max(self.last_speech_at, now)
+                self.closed = False
 
     def _force_finalize(self) -> None:
         """Close a line that has run too long even if the speaker never pauses."""

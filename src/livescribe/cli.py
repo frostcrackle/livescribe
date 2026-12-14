@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import os
+from datetime import datetime
 import signal
 import subprocess
 import sys
@@ -14,6 +15,7 @@ import numpy as np
 
 from . import apps, config
 from .asr import Engine, WhisperServer
+from .system import SystemTap
 from .tap import PortTap
 
 
@@ -85,10 +87,41 @@ def cmd_list(_args: argparse.Namespace) -> int:
     return 0
 
 
+def _tagger():
+    try:
+        from .sounds import SoundTagger
+
+        return SoundTagger()
+    except Exception:
+        return None
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     model = _model(args.model)
-    app_name = apps.resolve(args.app)
-    print(f"livescribe: capturing {app_name} with {model.name}", flush=True)
+    if args.device:
+        app_name = None
+        app_label = f"Output {args.device}"
+    elif args.all:
+        app_name = None
+        app_label = "All audio output"
+    else:
+        if not args.app:
+            raise SystemExit("pass --app NAME, or --all for the whole output")
+        app_name = apps.resolve(args.app)
+        app_label = app_name
+    print(f"livescribe: capturing {app_label} with {model.name}", flush=True)
+
+    save = None
+    if args.save:
+        path = Path(args.save).expanduser()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        save = path.open("a", encoding="utf-8", buffering=1)
+        save.write(f"# livescribe {datetime.now():%Y-%m-%d %H:%M:%S} — {app_label}\n")
+
+    def write_line(text: str) -> None:
+        if save is not None:
+            save.write(f"[{datetime.now():%H:%M:%S}] {text}\n")
+            save.flush()
 
     server = _server(model, args.threads)
     ui = config.load_ui()
@@ -118,6 +151,13 @@ def cmd_run(args: argparse.Namespace) -> int:
         if final and (committed or prev):
             line = committed or prev
             print(f"[{engine.audio_time:7.2f}s  lag {engine.lag:4.2f}s] {line}", flush=True)
+            write_line(line)
+
+    def on_event(tag: str) -> None:
+        if overlay is not None:
+            overlay.update("", f"[{tag}]", "")
+        print(f"[{engine.audio_time:7.2f}s] [{tag}]", flush=True)
+        write_line(f"[{tag}]")
 
     engine = Engine(
         server,
@@ -126,16 +166,24 @@ def cmd_run(args: argparse.Namespace) -> int:
         window=args.window,
         hop=args.hop,
         pause=args.pause,
+        tagger=_tagger(),
+        on_event=on_event,
     )
-    tap = PortTap(app_name, engine.feed)
+    if args.all or args.device:
+        tap = SystemTap(engine.feed, device=args.device)
+    else:
+        tap = PortTap(app_name, engine.feed)
     tap.start()
-    print(f"status: listening to {app_name}", flush=True)
+    print(f"status: listening to {app_label}", flush=True)
     worker = threading.Thread(target=engine.run, args=(stop,), daemon=True)
     worker.start()
 
     def status_loop() -> None:
         warned = False
         while not stop.wait(1.0):
+            if engine.non_speech:
+                warned = False
+                continue
             quiet = engine.audio_time - engine.last_speech_at
             if quiet > 4.0 and not warned:
                 print(
@@ -154,6 +202,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         stop.set()
         tap.stop()
         server.stop()
+        if save is not None:
+            save.close()
 
     def on_signal(*_args) -> None:
         shutdown()
@@ -303,7 +353,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_list.set_defaults(func=cmd_list)
 
     p_run = sub.add_parser("run", help="caption one application")
-    p_run.add_argument("--app", "-a", required=True, help="application name, as shown by list")
+    p_run.add_argument("--app", "-a", help="application name, as shown by list")
+    p_run.add_argument("--all", action="store_true", help="capture the whole default output instead of one app")
+    p_run.add_argument("--device", help="capture this Pulse source/monitor instead (advanced)")
+    p_run.add_argument("--save", help="append the transcript to this text file")
     p_run.add_argument("--model", "-m", help="path to a whisper.cpp ggml model")
     p_run.add_argument("--language", "-l", default="en", help="spoken language (default: en)")
     p_run.add_argument("--window", type=float, default=config.WINDOW_SECONDS, help="decode window in seconds")

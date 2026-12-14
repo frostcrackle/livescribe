@@ -42,7 +42,11 @@ selected app ──► its normal sink ──► your speakers (untouched)
   stream with `pactl` is reverted when EasyEffects pins it. livescribe instead creates a capture
   stream with autoconnect off and links the application's output ports into it. The application
   keeps playing to its normal sink; PipeWire fans the audio out as a second copy, so nothing is
-  rerouted and nothing is interrupted.
+  rerouted and nothing is interrupted. **All audio output** is also available: it records the
+  default sink's monitor instead of one application.
+* **Transcripts and sound tags.** Finalized lines and sound events can be appended to a text file
+  (the picker saves one per session by default). A small AudioSet tagger labels non-speech events
+  such as `[music]`, `[cough]`, `[throat clearing]`, `[laughter]`, `[sneeze]` and `[applause]`.
 * **Streaming, without jumping.** A window that starts at the current utterance is decoded every
   500 ms. The caption only ever grows: a hypothesis that extends what is shown replaces it, a
   shorter one is ignored, and a hypothesis that starts mid-line is stitched on by its overlap.
@@ -96,7 +100,10 @@ The picker lists every application currently playing audio. Choose one, press **
 captions**, and the overlay appears; **Stop** ends it. Pick the monitor and position in the same
 window; the arrow buttons move the overlay live and the choice is remembered for next time.
 Font, size and background opacity are in the same window, and their changes apply live. The
-Pause control tunes how much silence ends a line; it applies to the next Start. It can
+Pause control tunes how much silence ends a line; it applies to the next Start. Choose **All
+audio output** in the application list to caption everything playing on the default output.
+**Save transcript** writes finalized lines and sound tags to
+`~/.local/share/livescribe/transcripts/`; the **Transcripts** button opens that folder. It can
 also be launched straight into a session, which makes a convenient desktop shortcut:
 
 ```bash
@@ -129,9 +136,22 @@ livescribe run --app Firefox \
   the next Start).
 * `--no-overlay` prints committed lines in the terminal.
 * `--font`, `--font-size` and `--opacity` set the caption style; the picker edits the same values.
+* `--all` captures the whole default output instead of one application.
+* `--save FILE` appends finalized lines and sound tags to a text file.
 
 `livescribe demo --file talk.wav --realtime` runs the whole pipeline over a file, without
 capturing audio — useful to try a model.
+
+## Sound events (optional)
+
+Sound tagging uses [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) and its AudioSet
+Zipformer model. Install it into the project venv:
+
+```bash
+./scripts/install_sounds.sh
+```
+
+Without it, transcription works exactly as before; only the sound tags are missing.
 
 ## Models
 

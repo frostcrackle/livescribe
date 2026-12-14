@@ -16,6 +16,7 @@ DATA_DIR = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"
 MODEL_DIR = DATA_DIR / "models"
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / APP_NAME
 CONFIG_FILE = CONFIG_DIR / "config.json"
+TRANSCRIPT_DIR = DATA_DIR / "transcripts"
 SOCKET_PATH = Path(os.environ.get("XDG_RUNTIME_DIR", "/tmp")) / "livescribe.sock"
 
 UI_DEFAULTS = {
@@ -27,6 +28,7 @@ UI_DEFAULTS = {
     "font_size": 30,
     "opacity": 0.78,
     "pause": 0.45,
+    "save": True,
 }
 
 

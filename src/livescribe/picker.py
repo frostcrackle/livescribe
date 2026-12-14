@@ -5,6 +5,7 @@ import os
 import signal
 import socket
 import subprocess
+from datetime import datetime
 import sys
 import threading
 
@@ -181,6 +182,14 @@ class Picker:
         self.stop_button.set_sensitive(False)
         buttons.append(self.start_button)
         buttons.append(self.stop_button)
+        self.save_check = Gtk.CheckButton(label="Save transcript")
+        self.save_check.set_active(bool(self.ui.get("save", True)))
+        self.save_check.connect("toggled", self._save_toggled)
+        buttons.append(self.save_check)
+        open_transcripts = Gtk.Button(label="Transcripts")
+        open_transcripts.set_tooltip_text("Open the transcript folder")
+        open_transcripts.connect("clicked", self._open_transcripts)
+        buttons.append(open_transcripts)
         outer.append(buttons)
 
         self.status = Gtk.Label(label="Pick an application that is playing audio.")
@@ -322,23 +331,26 @@ class Picker:
             return
         grouped = apps.applications()
         names = list(grouped)
-        labels = [f"{name} — {len(grouped[name])} stream(s)" for name in names]
-        if not labels:
-            labels = ["Nothing is playing"]
-        if labels == self.labels and names == self.app_names:
-            self.start_button.set_sensitive(bool(names))
+        labels = ["All audio output"] + [
+            f"{name} — {len(grouped[name])} stream(s)" for name in names
+        ]
+        app_names = [None] + names
+        if labels == self.labels and app_names == self.app_names:
+            self.start_button.set_sensitive(True)
             return
         self.labels = labels
         previous = self._selected_app()
         self.app_dropdown.set_model(Gtk.StringList.new(labels))
-        self.app_names = names
-        if previous in names:
-            self.app_dropdown.set_selected(names.index(previous))
-        self.start_button.set_sensitive(bool(names))
-        if names:
-            self.status.set_text("Pick an application, then start.")
+        self.app_names = app_names
+        if previous in app_names:
+            self.app_dropdown.set_selected(app_names.index(previous))
         else:
-            self.status.set_text("Nothing is playing audio right now.")
+            self.app_dropdown.set_selected(0)
+        self.start_button.set_sensitive(True)
+        if names:
+            self.status.set_text("Pick an application, or caption all output.")
+        else:
+            self.status.set_text("Nothing is playing; All audio output is still available.")
 
     def refresh_models(self) -> None:
         self.models = []
@@ -381,6 +393,14 @@ class Picker:
             return self.app_names[index]
         return None
 
+    def _save_toggled(self, *_args) -> None:
+        self.ui["save"] = bool(self.save_check.get_active())
+        config.save_ui(save=self.ui["save"])
+
+    def _open_transcripts(self, *_args) -> None:
+        config.TRANSCRIPT_DIR.mkdir(parents=True, exist_ok=True)
+        subprocess.Popen(["xdg-open", str(config.TRANSCRIPT_DIR)])
+
     def _selected_model(self):
         index = self.model_dropdown.get_selected()
         if 1 <= index <= len(self.models):
@@ -420,16 +440,23 @@ class Picker:
         if self.child is not None:
             return
         name = self._selected_app()
-        if not name:
-            self.status.set_text("Nothing is playing audio right now.")
-            return
-        cmd = [sys.executable, "-m", "livescribe", "run", "--app", name]
+        if name is None:
+            cmd = [sys.executable, "-m", "livescribe", "run", "--all"]
+            slug = "all-output"
+        else:
+            cmd = [sys.executable, "-m", "livescribe", "run", "--app", name]
+            slug = name.replace("/", "_").replace(" ", "-")
         model = self._selected_model()
         if model is not None:
             cmd += ["--model", str(model)]
         language = self.language.get_text().strip()
         if language:
             cmd += ["--language", language]
+        if self.save_check.get_active():
+            config.TRANSCRIPT_DIR.mkdir(parents=True, exist_ok=True)
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            path = config.TRANSCRIPT_DIR / f"{stamp}-{slug}.txt"
+            cmd += ["--save", str(path)]
         cmd += [
             "--screen",
             str(self.ui["screen"]),
